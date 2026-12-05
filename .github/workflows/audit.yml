@@ -1,0 +1,27 @@
+name: Audit
+
+# Known-vulnerability check (RustSec advisory database) of the locked
+# dependency tree. Runs weekly because new advisories appear without any
+# change to this repository, and whenever the lockfile changes.
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  push:
+    paths: ["Cargo.lock"]
+  pull_request:
+    paths: ["Cargo.lock"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Audit
+        run: cargo audit --deny warnings
