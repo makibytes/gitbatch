@@ -39,6 +39,8 @@ pub(super) const SYM_FETCH: &str = "↺";
 pub(super) const C_BORDER: Color = Color::Rgb(70, 70, 90);
 pub(super) const C_TITLE_BG: Color = Color::Rgb(62, 35, 150);
 pub(super) const C_TITLE_FG: Color = Color::White;
+/// Column header of the repo table: the title bar's purple, as text.
+pub(super) const C_HEADER_FG: Color = C_TITLE_BG;
 
 pub(super) const C_MODE_PULL_BG: Color = Color::Rgb(21, 101, 192);
 pub(super) const C_MODE_MERGE_BG: Color = Color::Rgb(0, 150, 136);
@@ -82,7 +84,6 @@ pub(super) const C_GAUGE_BG: Color = Color::Rgb(40, 35, 55);
 pub(super) const C_AHEAD_FG: Color = Color::Rgb(102, 217, 131); // vibrant green — commits to push
 pub(super) const C_BEHIND_FG: Color = Color::Rgb(255, 183, 77); // amber — commits to pull
 pub(super) const C_AGE_FG: Color = Color::Rgb(95, 95, 115); // muted — relative age column
-pub(super) const C_STASH_FG: Color = Color::Rgb(150, 100, 200); // muted purple — stash count badge
 pub(super) const C_NOTICE_FG: Color = Color::Rgb(179, 157, 219); // lavender — transient status-bar notice
 
 // ── Colour support ────────────────────────────────────────────────────────────

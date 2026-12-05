@@ -278,29 +278,22 @@ fn repo_row_visual(
     // 4 = cursor(1) + space(1) + icon(1) + space(1)
     let name_w = repo_col_w.saturating_sub(4 + stash_badge.chars().count() as u16) as usize;
     let name = truncate(display_name, name_w);
-    let repo_cell: Cell<'static> =
-        if fetch_spin || fetch_failed || (!stash_badge.is_empty() && !selected) {
-            let mut spans: Vec<Span<'static>> = vec![Span::raw(format!("{cursor_sym} "))];
-            if fetch_spin {
-                spans.push(Span::styled(
-                    icon.to_string(),
-                    Style::default().fg(Color::White),
-                ));
-            } else if fetch_failed {
-                spans.push(Span::styled("!", Style::default().fg(C_NET_FG)));
-            } else {
-                spans.push(Span::raw(icon.to_string()));
-            }
-            spans.push(Span::raw(format!(" {name}")));
-            if !stash_badge.is_empty() && !selected {
-                spans.push(Span::styled(stash_badge, Style::default().fg(C_STASH_FG)));
-            } else if !stash_badge.is_empty() {
-                spans.push(Span::raw(stash_badge));
-            }
-            Cell::from(Line::from(spans))
+    // Only the spinner and the failed-fetch mark have a colour of their own;
+    // the name and the stash badge always take the row's.
+    let repo_cell: Cell<'static> = if fetch_spin || fetch_failed {
+        let marker = if fetch_spin {
+            Span::styled(icon.to_string(), Style::default().fg(Color::White))
         } else {
-            Cell::from(format!("{cursor_sym} {icon} {name}{stash_badge}"))
+            Span::styled("!", Style::default().fg(C_NET_FG))
         };
+        Cell::from(Line::from(vec![
+            Span::raw(format!("{cursor_sym} ")),
+            marker,
+            Span::raw(format!(" {name}{stash_badge}")),
+        ]))
+    } else {
+        Cell::from(format!("{cursor_sym} {icon} {name}{stash_badge}"))
+    };
     let msg_text = match &repo.state {
         RepoOpState::Fail { message: m, .. } => m.clone(),
         _ => snapshot.commit_subject.clone(),
@@ -602,7 +595,13 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
         if show_age {
             header_cells.push(Cell::from("age"));
         }
-        table = table.header(Row::new(header_cells).style(dim));
+        table = table.header(
+            Row::new(header_cells).style(
+                Style::default()
+                    .fg(C_HEADER_FG)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        );
     }
     frame.render_widget(table, area);
 }
@@ -957,7 +956,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
             "failed — credentials needed / push rejected (non-FF)",
             C_CREDS_FG,
         ),
-        icon_kv_line("{N}", "stash — repo has N stashed changesets", C_STASH_FG),
+        icon_kv_line("{N}", "stash — repo has N stashed changesets", Color::White),
     ];
 
     // Sized from the content, so adding a key can never clip the legend.
@@ -1893,6 +1892,88 @@ mod tests {
         };
         assert_eq!(column("main"), column("feature"));
         assert_eq!(column("feature"), column("other"));
+    }
+
+    /// Foreground colour of the cell that shows `needle` (its first character)
+    /// on the row containing `row_marker`.
+    fn fg_of(app: &mut App, row_marker: &str, needle: &str) -> Color {
+        cell_of(app, row_marker, needle).fg
+    }
+
+    /// The cell that shows `needle` (its first character) on the row
+    /// containing `row_marker`.
+    fn cell_of(app: &mut App, row_marker: &str, needle: &str) -> ratatui::buffer::Cell {
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        for y in 0..buffer.area.height {
+            let row: Vec<&str> = (0..buffer.area.width)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect();
+            let text = row.concat();
+            if text.contains(row_marker)
+                && let Some(byte) = text.find(needle)
+            {
+                let x = text[..byte].chars().count();
+                return buffer[(x as u16, y)].clone();
+            }
+        }
+        panic!("`{needle}` not found on a row with `{row_marker}`");
+    }
+
+    #[test]
+    fn column_headers_are_bold_in_the_title_bars_purple() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+
+        for label in ["repo", "branch", "message"] {
+            let cell = cell_of(&mut app, "message", label);
+            assert_eq!(cell.fg, C_TITLE_BG, "{label}");
+            assert!(cell.modifier.contains(Modifier::BOLD), "{label} is bold");
+        }
+        // Only the text takes the purple: the header has no bar behind it.
+        assert_eq!(cell_of(&mut app, "message", "repo").bg, Color::Reset);
+    }
+
+    #[test]
+    fn the_worktree_column_header_is_styled_the_same() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.worktree_mode = true;
+        app.wt_rows = vec![worktree_row("alpha", "", "alpha", None)];
+
+        let cell = cell_of(&mut app, "message", "wor"); // the label is cut to fit
+
+        assert_eq!(cell.fg, C_TITLE_BG);
+        assert!(cell.modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn the_stash_badge_takes_the_colour_of_its_row() {
+        let mut stashed = repo("alpha", "main", 0, 0);
+        stashed.snapshot.stash_count = 2;
+        stashed.state = RepoOpState::Fail {
+            message: "boom".into(),
+            kind: crate::tui::state::FailKind::Generic,
+        };
+        let mut app = app_with(vec![stashed, repo("beta", "main", 0, 0)]);
+        // Keep the cursor off the stashed row: selected and unselected rows
+        // are styled differently, and the badge must follow either.
+        app.repo_list.cursor = 1;
+
+        // (The name is cut to `alp…` to make room for the badge.)
+        let name = fg_of(&mut app, "boom", "alp");
+        let badge = fg_of(&mut app, "boom", "{2}");
+
+        assert_eq!(badge, name, "badge and name share the row's colour");
+        assert_ne!(name, Color::Reset, "the failed row really is coloured");
+    }
+
+    #[test]
+    fn the_stash_badge_is_also_uncoloured_on_the_selected_row() {
+        let mut stashed = repo("alpha", "main", 0, 0);
+        stashed.snapshot.stash_count = 1;
+        let mut app = app_with(vec![stashed]);
+
+        assert_eq!(fg_of(&mut app, "alp", "{1}"), fg_of(&mut app, "alp", "alp"));
     }
 
     #[test]
