@@ -1,7 +1,7 @@
 use clap::ValueEnum;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 #[clap(rename_all = "lowercase")]
 pub enum Mode {
@@ -14,16 +14,6 @@ pub enum Mode {
 }
 
 impl Mode {
-    pub const fn quick_mode(self) -> Option<Self> {
-        match self {
-            Self::Fetch => Some(Self::Fetch),
-            Self::Pull => Some(Self::Pull),
-            Self::Merge => Some(Self::Merge),
-            Self::Rebase => Some(Self::Rebase),
-            Self::Push => Some(Self::Push),
-        }
-    }
-
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Fetch => "fetch",

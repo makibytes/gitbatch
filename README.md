@@ -12,6 +12,8 @@ Download the latest release artifact from the [GitHub Releases page](https://git
 
 Release artifacts include binaries for `linux` (amd64/arm64, fully static), `darwin` (amd64/arm64), and `windows` (amd64).
 
+> **Windows:** the Windows binary is released, and CI builds it and runs the test suite on Windows (a non-blocking job, green so far). The TUI itself has not been tried interactively on Windows, though. The in-app credentials dialog hands git a small POSIX shell script (`GIT_ASKPASS`), so it can only work where git can run `sh` scripts (Git for Windows bundles one); if it doesn't, configure a credential helper instead.
+
 Example (macOS/Linux):
 ```bash
 # 1) Download the archive for your OS/architecture from the latest release page
@@ -32,7 +34,7 @@ From source (for developers and advanced users):
 1. install a recent version of Rust 
 2. run `cargo install --path .`
 
-gitbatch requires a `git` binary on `PATH`. The optional `Tab` handoff needs [lazygit](https://github.com/jesseduffield/lazygit) installed.
+gitbatch requires a `git` binary on `PATH` — version 2.30 or newer (for `--force-if-includes`, used by force-push). The optional `Tab` handoff needs [lazygit](https://github.com/jesseduffield/lazygit) installed.
 
 ## Use
 
@@ -42,6 +44,7 @@ Run `gitbatch` from the parent directory of your git repositories. The TUI start
 gitbatch                          # scan current directory
 gitbatch -d ~/src                 # scan a specific directory
 gitbatch -d ~/src -r 2            # scan recursively (depth 2)
+gitbatch --no-fetch               # don't fetch all remotes at startup
 gitbatch -q                       # quick mode: batch pull without TUI
 gitbatch -q -m merge              # quick mode: batch merge
 gitbatch -m push                  # start TUI in push mode
@@ -49,37 +52,51 @@ gitbatch --trace                  # append git command traces to gitbatch.log
 gitbatch --help                   # show all options
 ```
 
+Quick mode exits with a non-zero status if at least one repository operation fails. Repositories without an upstream branch are reported as `skipped (no upstream)` for pull/merge/rebase rather than counted as failures; progress is shown on stderr when it is a terminal.
+
+`-r` is the number of directory levels scanned below each path (`-r 0` and `-r 1` both mean the immediate children). Hidden directories and common dependency trees (`node_modules`, `target`, `vendor`, `venv`, …) are not descended into, but a hidden directory that is itself a repository (such as `~/.dotfiles`) is still found.
+
 ### Key bindings
+
+Where gitbatch does the same thing as [lazygit](https://github.com/jesseduffield/lazygit), it uses lazygit's key (`<` `>` `,` `.` `/` `s` `g` `d`, Shift+arrows). Where the function differs, gitbatch keeps its own. The keys are fixed, not configurable.
 
 | Key | Action |
 | --- | --- |
-| `j` / `k`, arrows | Move selection |
-| `PgUp` / `PgDn` | Jump by 10 rows |
-| `g` / `G` | Jump to top / bottom |
-| `←` / `→` | Scroll message column |
-| `Space` | Queue / unqueue repository |
-| `Enter` | Run queued repositories, or run on current repo if nothing is queued |
-| `a` / `A` | Queue all / clear queue **and** all result markers |
+| `j` / `k`, `↑` / `↓` | Move cursor |
+| `,` / `.`, `PgUp` / `PgDn` | Jump by 10 rows |
+| `<` / `>`, `Home` / `End` | Jump to top / bottom |
+| `h` / `l`, `←` / `→` | Scroll message column |
+| `/` | Filter repositories by name (live; `Enter` keeps the filter, `Esc` clears it) |
+| `R` | Refresh all repositories now (otherwise every 30 s) |
+| `Space` | Select / deselect repository |
+| `Shift+↑` / `Shift+↓` | Select a range of repositories |
+| `Enter` | Run on the selection, or on the current repo if nothing is selected |
+| `a` / `A` | Select all visible / clear selection **and** all result markers |
 | `m` | Cycle mode: `Pull → Merge → Rebase → Push → Pull` |
 | `f` | Fetch current repository |
 | `p` | Pull current repository (fast-forward) |
 | `P` | Push current repository |
 | `b` | Branches panel (local and remote branches) |
-| `s` | Status panel |
+| `i` | Info panel (short `git status`) |
 | `v` | Commit log panel |
 | `c` | Commit prompt |
 | `n` | New branch prompt (also inside the branches panel), or new worktree branch in worktree mode |
 | `u` | Set upstream tracking branch (e.g. `origin` or `origin/main`) |
 | `U` | Reset to upstream — confirm with `y` (mixed) or `H` (hard) |
-| `S` / `O` / `D` | Stash push / pop / drop (drop asks for confirmation) |
+| `s` / `g` / `d` | Stash push / pop / drop (drop asks for confirmation) |
 | `W` | Toggle worktree mode |
-| `d` / `L` / `X` | Remove worktree / lock-unlock worktree / prune worktrees (in worktree mode) |
-| `t` | Toggle sorting by name / modification time |
+| `d` / `L` / `X` | Remove worktree / lock-unlock worktree / prune worktrees (in worktree mode; `d` is stash drop outside it) |
+| `t` | Toggle sorting by name / last commit time |
 | `Tab` | Open lazygit for the selected repository |
+| `Esc` | Clear the filter, then a result marker; closes panels and dialogs |
 | `?` | Toggle help |
 | `q` / `Ctrl+C` | Quit (`q` closes an open panel first) |
 
-Inside the branches panel: `Space`/`c` checkout, `n` new branch, `d` delete, `D` force-delete. The panel lists local branches followed by remote branches; remote branches that are already tracked by a local branch are hidden (the tracking info on the local line covers them). Checking out a remote branch creates a local tracking branch; `d` on a remote branch deletes it on the remote. When several repos are tagged, panels show the branches common to all of them and every action fans out over the whole selection — destructive ones after a confirmation dialog.
+Ctrl/Alt combinations never trigger a command. `Ctrl+C` always quits.
+
+**The filter** narrows the list to repositories whose name contains the text (case-insensitive). Batch actions only ever touch what is visible: `a` selects visible repositories, and repositories you selected earlier but have filtered out are ignored until the filter is cleared (the title bar shows `selected:2 (+1 hidden)`).
+
+Inside the branches panel: `Space`/`c` checkout, `n` new branch, `d` delete, `D` force-delete. The panel lists local branches followed by remote branches, each group with the most recently committed branch first. Every row shows the branch (`*` = checked out here, `+` = checked out in another worktree), its upstream with ahead/behind counts such as `[origin/main: ahead 1]`, the age of its last commit and that commit's subject. Remote branches that are already tracked by a local branch are hidden (the tracking info on the local line covers them). Checking out a remote branch creates a local tracking branch; `d` on a remote branch deletes it on the remote. When several repos are selected, panels show the branches common to all of them and every action fans out over the whole selection — destructive ones after a confirmation dialog.
 
 ### Mode cycle
 
@@ -90,7 +107,7 @@ The `m` key cycles through git operations:
 3. **Rebase** — `git pull --rebase` — rebase local commits on upstream (linear history)
 4. **Push** — `git push` — push local commits to remote (with a confirmation dialog for `--force` if rejected). If the branch has no upstream yet, gitbatch pushes with `-u` so the remote branch is created and tracking is set — create a branch locally and simply push to publish it.
 
-Fetch is not part of the cycle: gitbatch fetches all repositories automatically at startup. Use `f` for an on-demand fetch of the current/tagged repos, or `-q -m fetch` for a headless fetch.
+Fetch is not part of the cycle: gitbatch fetches all repositories automatically at startup. Use `f` for an on-demand fetch of the current/selected repos, or `-q -m fetch` for a headless fetch.
 
 ### Worktree mode
 
@@ -98,18 +115,20 @@ Press `W` to switch the overview into **worktree mode**. Repositories that share
 
 Available worktree actions:
 
-- `n` — create a new linked worktree by entering a branch name and path
-- `d` — remove the selected linked worktree
+- `n` — create a new linked worktree: enter a branch name — an existing local branch is checked out, otherwise a new one is created from HEAD
+- `d` — remove the selected linked worktree (asks for confirmation; the main worktree can't be removed)
 - `L` — lock or unlock the selected linked worktree
 - `X` — prune stale worktree metadata
 
 When you type a branch name in the worktree prompt, gitbatch prefills the path with a sibling directory named `<repo>.<branch-sanitized>`, for example `myproject.feature-auth`.
 
-The status panel (`s`) also reflects the selected worktree.
+Each checkout of a repository gets its own row, labelled `[main]` or `[directory]` and followed by *that* checkout's branch (with ahead/behind counts); its changes marker and last commit message are the checkout's own too. A repository that is found through several of its checkouts is listed once. The rows are re-read together with the periodic refresh.
+
+The info panel (`i`) also reflects the selected worktree.
 
 ### Configuration
 
-Configuration is stored at `$XDG_CONFIG_HOME/gitbatch/config.yml` (macOS: `~/Library/Application Support/gitbatch/config.yml`).
+Configuration is stored at `$XDG_CONFIG_HOME/gitbatch/config.yml` (macOS: `~/Library/Application Support/gitbatch/config.yml`). On first run gitbatch writes a fully commented template there; every setting is optional, and command-line flags override the file. Unknown keys are rejected with an error naming the file, so a typo like `auto-stash:` can't silently do nothing.
 
 ```yaml
 # Directories to scan (used when no -d flag is given)
@@ -122,7 +141,16 @@ recursion: 1        # directory scan depth
 quick: false        # start in quick mode by default
 trace: false        # append git command traces to gitbatch.log
 auto_stash: false   # stash a dirty tree before pull/merge/rebase, restore after
+fetch_on_start: true  # fetch all remotes when the TUI starts (--no-fetch turns it off)
+refresh_interval: 30  # seconds between status refreshes; 0 = only on R (otherwise >= 5)
+fetch_interval: 0     # seconds between repeated fetches; 0 = only at startup (otherwise >= 60)
 ```
+
+`~` at the start of a path is expanded; directories that don't exist are reported when the TUI starts. With `fetch_interval` set, repositories that fall behind during a session are queued for pulling just like after the startup fetch.
+
+### Colours
+
+gitbatch uses 24-bit colour when the terminal announces it (`COLORTERM=truecolor`, or on Windows). Otherwise, for example in macOS Terminal.app or over SSH without `COLORTERM`, it falls back to the nearest colours of the 256-colour palette. Set [`NO_COLOR`](https://no-color.org) to drop colours entirely; the cursor row is then shown in reverse video.
 
 ## Error handling
 
@@ -139,17 +167,21 @@ Failures show per-repo with a categorized icon and color, plus the git message i
 When `git pull` or `git merge` results in conflicts:
 
 1. Conflicts are highlighted with the ⚠ icon and amber color
-2. The status panel (`s`) shows the working-tree state
+2. The info panel (`i`) shows the working-tree state
 3. Press `Tab` to open lazygit for detailed conflict resolution
 4. After resolving in lazygit, return and press `Enter` to retry
 
 ### Force-push safety
 
-When a push is rejected as non-fast-forward, a force-push confirmation dialog opens automatically. Confirm with `y` / `Enter`, or cancel with `n` / `Esc`. Use this **only when intentional** — force-push overwrites remote history.
+When a push is rejected as non-fast-forward, a force-push confirmation dialog opens automatically. Confirm with `y` / `Enter`, or cancel with `n` / `Esc`. Use this **only when intentional** — force-push overwrites remote history. The retry uses `--force-with-lease --force-if-includes`, so it still refuses if the remote moved again after your last fetch — even gitbatch's own background fetch — rather than overwriting an unseen commit.
+
+### Batch confirmation
+
+`P` (push) over more than one selected repo opens a confirmation naming the repo count first (e.g. "Push to 12 remotes") — a multi-repo push, the one operation that changes what's on the remote, never fires without you seeing its scope. `Enter`, `p`, and `f` fan out immediately regardless of selection size: fetch/pull/merge/rebase only read from the remote and write locally, so a bad result is a local, cheaply-reverted mistake, not something that touches the remote.
 
 ### Reset operations
 
-Press `U` to reset the current (or all tagged) repositories to upstream:
+Press `U` to reset the current (or all selected) repositories to upstream:
 
 - `y` / `Enter` — `git reset --mixed @{upstream}` — keep changes, unstage commits
 - `H` — `git reset --hard @{upstream}` — discard all local changes and commits
@@ -158,14 +190,15 @@ Repos without an upstream are skipped automatically.
 
 ### Auto-stash
 
-With `auto_stash: true` in the config, pull/merge/rebase on a dirty repository automatically runs `git stash push` first and `git stash pop` afterwards:
+With `auto_stash: true` in the config, pull/merge/rebase on a dirty repository automatically runs `git stash push --include-untracked` first and `git stash pop` afterwards:
 
 - on success the result message ends with `auto-stash restored`
-- if the pop conflicts, the stash entry (`gitbatch auto-stash`) is kept and the message says so — resolve manually, the stash badge `{N}` marks the repo
-- if the operation itself fails, the stash is popped back immediately
-- untracked files are not stashed (plain `git stash push` semantics)
+- if the pop conflicts, or if the stash stack changed underneath the operation (e.g. you stashed something else manually while it was running), the stash entry (`gitbatch auto-stash`) is kept rather than risk popping the wrong one — the message says so, resolve manually; the stash badge `{N}` marks the repo
+- if the operation itself fails, the stash is restored the same way
+- a clean tree never creates a stash entry in the first place, so a stale "dirty" reading can never pop a stash you made yourself
+- untracked files are stashed too, so pull/rebase/merge can proceed on trees with new files
 
-Note: the `a` (queue-all) safety gating is unchanged — repos whose incoming changes overlap the dirty tree still aren't auto-queued; auto-stash applies when you run the operation.
+Note: `a` (select-all) has its own, more conservative safety gating — a repo with incoming changes that overlap the dirty tree still isn't auto-selected; auto-stash only comes into play once you run the operation.
 
 ### Cherry-pick & tag management
 
@@ -178,20 +211,20 @@ Not built into gitbatch — press `Tab` to handle cherry-picks and tags interact
 **Daily sync (safe default)**
 
 1. Start `gitbatch -d ~/projects -r 2`
-2. gitbatch fetches every repo automatically at startup; repos that can fast-forward cleanly are pre-tagged (`●`) for you
-3. Mode is "Pull (FF)" by default — press `Enter` → pulls all tagged repos
+2. gitbatch fetches every repo automatically at startup; repos that can fast-forward cleanly are pre-selected (`●`) for you
+3. Mode is "Pull (FF)" by default — press `Enter` and it pulls every selected repo immediately
 4. Verify results: green `✓`, amber `⚠` for conflicts, red `✗` for FF failures
-5. Press `m` → "Merge" or "Rebase" for diverged branches, re-queue with `Space`/`a` and retry
+5. Press `m` → "Merge" or "Rebase" for diverged branches, reselect with `Space`/`a` and retry
 
 **Feature branch cleanup**: press `W` for worktree mode, `X` to prune dead worktrees, `L` to lock/unlock, then commit and `P` to push.
 
-**Staged release**: tag only your staging repos with `Space`, switch to "Push" mode, `Enter`, verify results are clean — then repeat for the production repos. Test with a subset first; the best batch operation is one you can undo.
+**Staged release**: select only your staging repos with `Space`, switch to "Push" mode, `Enter`, verify results are clean — then repeat for the production repos. Test with a subset first; the best batch operation is one you can undo.
 
-**Batch branch management**: tag repos with `Space`, press `b` — the panel shows the branches **common** to all tagged repos. `n` creates and checks out the same branch everywhere; later `d` on that branch deletes it everywhere (destructive variants always ask for confirmation first).
+**Batch branch management**: select repos with `Space`, press `b` — the panel shows the branches **common** to all selected repos. `n` creates and checks out the same branch everywhere; later `d` on that branch deletes it everywhere (destructive variants always ask for confirmation first).
 
 ### Error recovery
 
-- **Red ✗** (e.g. `no tracking information`): press `u` to set an upstream directly (accepts `origin` or `origin/branch`, works across all tagged repos), or `Tab` for lazygit diagnosis
+- **Red ✗** (e.g. `no tracking information`): press `u` to set an upstream directly (accepts `origin` or `origin/branch`, works across all selected repos), or `Tab` for lazygit diagnosis
 - **Gray ✗** (network): check connectivity, then `f` to retry the fetch
 - **Amber ⚠** (conflicts): `Tab` → resolve in lazygit → `git merge --continue` / `git rebase --continue` → back in gitbatch press `Enter` to retry
 - **`?`** (auth): the credentials prompt opens automatically and retries; if it fails again, check SSH keys or token permissions
@@ -203,7 +236,7 @@ Not built into gitbatch — press `Tab` to handle cherry-picks and tags interact
 | Icon | Meaning |
 |------|---------|
 | ` ` (space) | Idle |
-| `●` | Queued — will run on Enter |
+| `●` | Selected — will run on Enter |
 | `⠋` | Working |
 | `✓` | Success |
 | `✗` | Failed (gray = network problem) |
@@ -221,12 +254,14 @@ Not built into gitbatch — press `Tab` to handle cherry-picks and tags interact
 
 ### Pro tips
 
-- `t` toggles sorting between name and modification time — use modified sort to find stale repos
-- `←` / `→` scroll the message column to read long error messages
-- `a` then a glance at the `●` count is a quick sanity check before a mass operation; `A` clears the queue and all result markers in one stroke
+- `t` toggles sorting between name and last commit time — use commit-time sort to find stale repos
+- `h` / `l` (or `←` / `→`) scroll the message column to read long error messages
+- `/` narrows the list while you type; `Shift+↓` then extends a selection over the rows you can see
+- `a` then a glance at the `●` count is a quick sanity check before a mass operation; `A` clears the selection and all result markers in one stroke
 - `v` opens the commit log panel — check what you're about to push before switching to push mode
-- Stash workflow: `S` stash → pull → `O` pop — or set `auto_stash: true` and let gitbatch do exactly this around every pull/merge/rebase
-- Queue first, review, then press `Enter` — don't run blindly, and verify before force-pushes, hard resets, and batch deletes
+- Stash workflow: `s` stash → pull → `g` pop — or set `auto_stash: true` and let gitbatch do exactly this around every pull/merge/rebase
+- On a slow network, start with `--no-fetch` (or `fetch_on_start: false`) and press `f` on just the repos you care about
+- Select first, review, then press `Enter` — don't run blindly, and verify before force-pushes, hard resets, and batch deletes
 
 ### Debugging
 
