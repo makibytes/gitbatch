@@ -1114,6 +1114,16 @@ mod tests {
         );
     }
 
+    /// Whether `git worktree list --porcelain` lists a worktree directory called
+    /// `name`. Compared by directory name: git prints `C:/Users/…` with forward
+    /// slashes on Windows, which never matches a native `C:\Users\…` string.
+    fn lists_worktree(listing: &str, name: &str) -> bool {
+        listing
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .any(|path| Path::new(path).file_name().is_some_and(|n| n == name))
+    }
+
     #[tokio::test]
     async fn worktree_add_and_remove_round_trip() {
         let repo = init_repo();
@@ -1125,7 +1135,7 @@ mod tests {
             .await
             .unwrap();
         let listing = runner.worktree_list(repo.path()).await.unwrap();
-        assert!(listing.contains(worktree_path.to_string_lossy().as_ref()));
+        assert!(lists_worktree(&listing, "repo.feature-test"), "{listing}");
         assert!(listing.contains("refs/heads/feature/test"), "{listing}");
 
         runner
@@ -1133,7 +1143,7 @@ mod tests {
             .await
             .unwrap();
         let listing = runner.worktree_list(repo.path()).await.unwrap();
-        assert!(!listing.contains(worktree_path.to_string_lossy().as_ref()));
+        assert!(!lists_worktree(&listing, "repo.feature-test"), "{listing}");
     }
 
     #[tokio::test]
@@ -1766,8 +1776,13 @@ mod tests {
 
         assert!(message.ends_with("auto-stash restored"), "{message}");
         assert!(clone.join("remote.txt").exists(), "the pull happened");
+        // `core.autocrlf` (the default of git for Windows) may turn the LF the
+        // file was written with into CRLF when git restores it; that is git's
+        // own conversion, so only the content is compared.
         assert_eq!(
-            fs::read_to_string(clone.join("local.txt")).unwrap(),
+            fs::read_to_string(clone.join("local.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "my untracked work\n"
         );
         assert_eq!(
