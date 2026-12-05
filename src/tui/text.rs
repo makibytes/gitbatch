@@ -1,72 +1,103 @@
-//! Pure text-parsing and text-editing helpers used by the TUI: branch-name
-//! parsing from `git branch` output, and single-line prompt input editing
+//! Pure text-parsing and text-editing helpers used by the TUI: branch-panel
+//! formatting, and single-line prompt input editing
 //! (char-boundary math, word-wise backspace, branch-name validation). None
 //! of this touches `App` — it's plain string manipulation, split out so it
 //! can be read and tested in isolation from the UI state machine.
 
 use std::collections::HashSet;
 
-// ── Branch-name parsing ──────────────────────────────────────────────────────
+use crate::git::BranchInfo;
 
-/// Extract the branch name from one line of `git branch --all -vv` output.
-/// Strips leading markers (`*`, `+`, spaces) and returns the first
-/// whitespace-delimited token (the ref name). Returns `None` for header /
-/// arrow lines (e.g. `remotes/origin/HEAD -> origin/main`).
+// ── Branch panel ─────────────────────────────────────────────────────────────
+
+/// Extract the branch name from one line of the branch panel: the first
+/// word after the `*` / `+` markers and spaces.
 pub(super) fn parse_branch_name(line: &str) -> Option<&str> {
-    let trimmed = line.trim_start_matches(['*', '+', ' ']);
-    let name = trimmed.split_whitespace().next()?;
-    // Skip symbolic refs like `remotes/origin/HEAD`
-    if trimmed.contains(" -> ") {
-        return None;
-    }
-    Some(name)
+    line.trim_start_matches(['*', '+', ' '])
+        .split_whitespace()
+        .next()
 }
 
-/// Collect the set of branch names from `git branch [-r] -vv` output.
-pub(super) fn parse_branch_names(output: &str) -> HashSet<String> {
-    output
-        .lines()
-        .filter_map(parse_branch_name)
-        .map(ToString::to_string)
-        .collect()
-}
-
-/// For a `git branch --all` row naming a remote-tracking branch
-/// (`remotes/origin/x`), return the `origin/x` form used by the remote flows.
+/// For a panel row naming a remote-tracking branch (`remotes/origin/x`),
+/// return the `origin/x` form used by the remote flows.
 pub(super) fn remote_short_ref(name: &str) -> Option<&str> {
     name.strip_prefix("remotes/")
 }
 
-/// From one local-branch line of `git branch --all -vv --no-abbrev` output,
-/// extract the upstream short ref (`origin/x`) out of the tracking bracket
-/// that follows the SHA, e.g. `[origin/x]` or `[origin/x: ahead 1]`.
-fn upstream_of_local_line(line: &str) -> Option<&str> {
-    let name = parse_branch_name(line)?;
-    if name.starts_with("remotes/") {
-        return None;
-    }
-    // Tokens: name, 40-char SHA, then optionally `[upstream...`.
-    let mut tokens = line.trim_start_matches(['*', '+', ' ']).split_whitespace();
-    tokens.next()?; // name
-    let sha = tokens.next()?;
-    if sha.len() != 40 || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    let bracket = tokens.next()?.strip_prefix('[')?;
-    Some(bracket.trim_end_matches([']', ':']))
+/// The branches worth listing: `remotes/origin/x` rows are dropped when a
+/// local branch in the same list already tracks `origin/x` — the tracking
+/// info shown on the local row makes the remote row redundant.
+pub(super) fn visible_branches(branches: &[BranchInfo]) -> Vec<&BranchInfo> {
+    let tracked: HashSet<&str> = branches
+        .iter()
+        .filter(|branch| !branch.is_remote)
+        .filter_map(|branch| branch.upstream.as_deref())
+        .collect();
+    branches
+        .iter()
+        .filter(|branch| {
+            remote_short_ref(&branch.name).is_none_or(|short| !tracked.contains(short))
+        })
+        .collect()
 }
 
-/// Drop `remotes/origin/x` rows from `git branch --all -vv` output when a
-/// local branch in the same output already tracks `origin/x` — the tracking
-/// info shown on the local line makes the remote row redundant.
-pub(super) fn filter_tracked_remotes(output: &str) -> String {
-    let tracked: HashSet<&str> = output.lines().filter_map(upstream_of_local_line).collect();
-    output
-        .lines()
-        .filter(|line| {
-            parse_branch_name(line)
-                .and_then(remote_short_ref)
-                .is_none_or(|short| !tracked.contains(short))
+/// Names of the branches [`visible_branches`] lists.
+pub(super) fn branch_names(branches: &[BranchInfo]) -> HashSet<String> {
+    visible_branches(branches)
+        .into_iter()
+        .map(|branch| branch.name.clone())
+        .collect()
+}
+
+/// Longest name / tracking column before padding stops lining things up.
+const MAX_COLUMN: usize = 40;
+
+/// One row per branch for the panel: marker (`*` current, `+` checked out in
+/// another worktree), name, `[upstream: ahead 1]`, relative date, subject.
+/// The name stays the first word so [`parse_branch_name`] can read it back.
+pub(super) fn branch_lines(branches: &[BranchInfo]) -> String {
+    let rows: Vec<(char, &str, String, &str, &str)> = visible_branches(branches)
+        .into_iter()
+        .map(|branch| {
+            let marker = if branch.is_current {
+                '*'
+            } else if branch.in_other_worktree {
+                '+'
+            } else {
+                ' '
+            };
+            let tracking = match (&branch.upstream, branch.track.as_str()) {
+                (Some(upstream), "") => format!("[{upstream}]"),
+                (Some(upstream), track) => format!("[{upstream}: {track}]"),
+                (None, _) => String::new(),
+            };
+            (
+                marker,
+                branch.name.as_str(),
+                tracking,
+                branch.date.as_str(),
+                branch.subject.as_str(),
+            )
+        })
+        .collect();
+    let widest = |len: fn(&(char, &str, String, &str, &str)) -> usize| {
+        rows.iter().map(len).max().unwrap_or(0).min(MAX_COLUMN)
+    };
+    let name_width = widest(|row| row.1.chars().count());
+    let tracking_width = widest(|row| row.2.chars().count());
+    let date_width = rows
+        .iter()
+        .map(|row| row.3.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    rows.iter()
+        .map(|(marker, name, tracking, date, subject)| {
+            format!(
+                "{marker} {name:<name_width$}  {tracking:<tracking_width$}  {date:<date_width$}  {subject}"
+            )
+            .trim_end()
+            .to_string()
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -151,39 +182,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filter_tracked_remotes_drops_only_tracked_remote_rows() {
-        let sha = "a".repeat(40);
-        let output = [
-            // tracked, plain bracket
-            format!("* main                {sha} [origin/main] tip"),
-            // tracked with counts
-            format!("  feature             {sha} [origin/feature: ahead 1, behind 2] wip"),
-            // upstream gone — remote row doesn't exist anyway, must not panic
-            format!("  stale               {sha} [origin/stale: gone] old"),
-            // local without upstream
-            format!("  local-only          {sha} no upstream here"),
-            // symbolic ref line is kept
-            "  remotes/origin/HEAD -> origin/main".to_string(),
-            // tracked by the locals above → dropped
-            format!("  remotes/origin/main {sha} tip"),
-            format!("  remotes/origin/feature {sha} wip"),
-            // remote-only branch → kept
-            format!("  remotes/origin/other {sha} other work"),
-        ]
-        .join("\n");
-
-        let filtered = filter_tracked_remotes(&output);
-        assert!(filtered.contains("* main"));
-        assert!(filtered.contains("  feature"));
-        assert!(filtered.contains("  stale"));
-        assert!(filtered.contains("local-only"));
-        assert!(filtered.contains("remotes/origin/HEAD -> origin/main"));
-        assert!(!filtered.contains("remotes/origin/main"));
-        assert!(!filtered.contains("remotes/origin/feature"));
-        assert!(filtered.contains("remotes/origin/other"));
-    }
-
-    #[test]
     fn validate_branch_name_accepts_normal_names() {
         for name in ["main", "feature/foo", "release-1.2", "hotfix_x", "a/b/c"] {
             assert!(validate_branch_name(name).is_ok(), "{name}");
@@ -254,64 +252,99 @@ mod tests {
         assert_eq!(prev_char_boundary(s, 0), 0);
     }
 
+    fn branch(name: &str, upstream: Option<&str>, track: &str) -> BranchInfo {
+        BranchInfo {
+            is_remote: name.starts_with("remotes/"),
+            name: name.to_string(),
+            is_current: false,
+            in_other_worktree: false,
+            upstream: upstream.map(ToString::to_string),
+            track: track.to_string(),
+            date: "2 days ago".into(),
+            subject: "a subject".into(),
+        }
+    }
+
     #[test]
-    fn parse_branch_name_extracts_current_branch() {
+    fn remotes_tracked_by_a_local_branch_are_hidden_and_others_kept() {
+        let branches = [
+            branch("main", Some("origin/main"), ""),
+            branch("feature", Some("origin/feature"), "ahead 1, behind 2"),
+            branch("stale", Some("origin/stale"), "gone"),
+            branch("local-only", None, ""),
+            branch("remotes/origin/main", None, ""),
+            branch("remotes/origin/feature", None, ""),
+            branch("remotes/origin/other", None, ""),
+        ];
+
+        let names: Vec<_> = visible_branches(&branches)
+            .iter()
+            .map(|b| b.name.as_str())
+            .collect();
+
         assert_eq!(
-            parse_branch_name("* main  abc1234 commit msg"),
+            names,
+            [
+                "main",
+                "feature",
+                "stale",
+                "local-only",
+                "remotes/origin/other"
+            ]
+        );
+        assert_eq!(branch_names(&branches).len(), 5);
+    }
+
+    #[test]
+    fn panel_rows_start_with_a_marker_and_the_name_and_align_their_columns() {
+        let mut current = branch("main", Some("origin/main"), "");
+        current.is_current = true;
+        let mut elsewhere = branch("topic", Some("origin/topic"), "ahead 1");
+        elsewhere.in_other_worktree = true;
+        let plain = branch("a-much-longer-branch", None, "");
+
+        let text = branch_lines(&[current, elsewhere, plain]);
+        let lines: Vec<&str> = text.lines().collect();
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with("* main "), "{}", lines[0]);
+        assert!(lines[1].starts_with("+ topic "), "{}", lines[1]);
+        assert!(
+            lines[2].starts_with("  a-much-longer-branch "),
+            "{}",
+            lines[2]
+        );
+        assert!(lines[0].contains("[origin/main]"));
+        assert!(lines[1].contains("[origin/topic: ahead 1]"));
+        // The date column lines up whatever the width of the columns before it.
+        let date_at = |line: &str| line.find("2 days ago").unwrap();
+        assert_eq!(date_at(lines[0]), date_at(lines[1]));
+        assert_eq!(date_at(lines[1]), date_at(lines[2]));
+        assert!(lines.iter().all(|line| line.ends_with("a subject")));
+        for (line, name) in lines.iter().zip(["main", "topic", "a-much-longer-branch"]) {
+            assert_eq!(parse_branch_name(line), Some(name));
+        }
+    }
+
+    #[test]
+    fn parse_branch_name_reads_panel_rows_and_plain_names() {
+        assert_eq!(
+            parse_branch_name("* main  [origin/main]  now  tip"),
             Some("main")
         );
-    }
-
-    #[test]
-    fn parse_branch_name_extracts_regular_branch() {
+        assert_eq!(parse_branch_name("+ develop  now  msg"), Some("develop"));
         assert_eq!(
-            parse_branch_name("  feature/foo  abc1234 commit msg"),
-            Some("feature/foo")
+            parse_branch_name("  remotes/origin/x  1 day ago  rename a -> b"),
+            Some("remotes/origin/x")
         );
+        // The multi-repo panel lists bare names.
+        assert_eq!(parse_branch_name("feature/foo"), Some("feature/foo"));
+        assert_eq!(parse_branch_name("   "), None);
     }
 
     #[test]
-    fn parse_branch_name_extracts_remote_branch() {
-        assert_eq!(
-            parse_branch_name("  remotes/origin/main  abc1234 commit msg"),
-            Some("remotes/origin/main")
-        );
-    }
-
-    #[test]
-    fn parse_branch_name_skips_symbolic_ref() {
-        assert_eq!(
-            parse_branch_name("  remotes/origin/HEAD -> origin/main"),
-            None
-        );
-    }
-
-    #[test]
-    fn parse_branch_name_with_plus_marker() {
-        // The `+` marker is used for worktree-checked-out branches.
-        assert_eq!(parse_branch_name("+ develop  abc1234 msg"), Some("develop"));
-    }
-
-    #[test]
-    fn parse_branch_names_collects_set() {
-        let output = "\
-* main       abc1234 first commit
-  feature/a  def5678 second commit
-  feature/b  ghi9012 third commit
-  remotes/origin/HEAD -> origin/main
-  remotes/origin/main abc1234 first commit";
-        let names = parse_branch_names(output);
-        assert!(names.contains("main"));
-        assert!(names.contains("feature/a"));
-        assert!(names.contains("feature/b"));
-        assert!(names.contains("remotes/origin/main"));
-        // Symbolic refs should be excluded.
-        assert!(!names.iter().any(|n| n.contains("HEAD")));
-        assert_eq!(names.len(), 4);
-    }
-
-    #[test]
-    fn parse_branch_names_empty_input() {
-        assert!(parse_branch_names("").is_empty());
+    fn no_branches_make_an_empty_panel() {
+        assert_eq!(branch_lines(&[]), "");
+        assert!(branch_names(&[]).is_empty());
     }
 }

@@ -1,6 +1,8 @@
+mod branch;
 mod runner;
 mod status;
 
+pub use branch::{BranchInfo, parse_branches};
 pub use runner::{AutoStashGuard, Credentials, GitOutput, GitRunner, RemoteAction};
 pub use status::{BranchStatus, RepositorySnapshot};
 

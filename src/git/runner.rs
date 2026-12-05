@@ -1,25 +1,50 @@
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     ffi::OsStr,
     fs,
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
 
-use regex::Regex;
-use tokio::{process::Command, time::timeout};
+use tokio::{process::Command, sync::Semaphore, time::timeout};
 
+use super::{BranchInfo, parse_branches};
 use crate::{AppError, Result, mode::Mode};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How many git processes that talk to a remote (`fetch`, `pull`, `push`, …)
+/// may run at once. Deliberately far below the local limit: dozens of
+/// simultaneous SSH/HTTPS connections to one host trip server-side
+/// throttling (`MaxStartups`, GitHub's per-IP limits), which surfaces as
+/// bogus "connection reset" failures on repos that are perfectly fine.
+const REMOTE_CONCURRENCY: usize = 8;
+
+/// Options appended to the user's SSH command so a remote operation fails
+/// fast instead of prompting on the terminal gitbatch's TUI owns, or
+/// hanging on an unreachable host.
+const SSH_BATCH_OPTIONS: &str = "-o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1";
+
+/// Process-count limits shared by every clone of a [`GitRunner`], so a batch
+/// of any size (startup fetch, `Enter` over 200 selected repos, the periodic
+/// refresh) is bounded in this one place rather than by each caller.
+#[derive(Debug)]
+struct Limits {
+    local: Semaphore,
+    remote: Semaphore,
+}
 
 #[derive(Debug, Clone)]
 pub struct GitRunner {
     timeout: Duration,
     trace_log: Option<PathBuf>,
+    limits: Arc<Limits>,
+    /// Resolved `GIT_SSH_COMMAND` per repository (see `ssh_command`).
+    ssh_commands: Arc<Mutex<HashMap<PathBuf, Option<String>>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -60,23 +85,21 @@ pub struct AutoStashGuard {
 
 impl Default for GitRunner {
     fn default() -> Self {
-        Self {
-            timeout: DEFAULT_TIMEOUT,
-            trace_log: None,
-        }
+        Self::with_trace(DEFAULT_TIMEOUT, None)
     }
 }
 
 impl GitRunner {
-    pub fn new(timeout: Duration) -> Self {
+    pub fn with_trace(timeout: Duration, trace_log: Option<PathBuf>) -> Self {
         Self {
             timeout,
-            trace_log: None,
+            trace_log,
+            limits: Arc::new(Limits {
+                local: Semaphore::new(super::worker_limit()),
+                remote: Semaphore::new(REMOTE_CONCURRENCY),
+            }),
+            ssh_commands: Arc::default(),
         }
-    }
-
-    pub fn with_trace(timeout: Duration, trace_log: Option<PathBuf>) -> Self {
-        Self { timeout, trace_log }
     }
 
     pub async fn run<I, S>(&self, dir: &Path, args: I) -> Result<GitOutput>
@@ -85,19 +108,6 @@ impl GitRunner {
         S: AsRef<OsStr>,
     {
         self.run_internal(dir, args, None, true).await
-    }
-
-    pub async fn run_with_credentials<I, S>(
-        &self,
-        dir: &Path,
-        args: I,
-        credentials: &Credentials,
-    ) -> Result<GitOutput>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        self.run_internal(dir, args, Some(credentials), true).await
     }
 
     /// Like `run`, but disables git's optional-lock taking
@@ -137,25 +147,41 @@ impl GitRunner {
                 .collect::<Vec<_>>()
                 .join(" ")
         );
+        let remote = args_vec
+            .first()
+            .and_then(|arg| arg.to_str())
+            .is_some_and(is_remote_subcommand);
+
+        // Wait for a slot *before* the timeout starts: time spent queued
+        // behind a large batch must not count against this command's budget.
+        let pool = if remote {
+            &self.limits.remote
+        } else {
+            &self.limits.local
+        };
+        let _slot = pool
+            .acquire()
+            .await
+            .map_err(|_| AppError::Message("git worker pool closed".into()))?;
 
         let askpass = match credentials {
             Some(creds) => Some(AskPassScript::create(creds).map_err(|error| {
-                AppError::Config(format!("failed to create askpass helper: {error}"))
+                AppError::Message(format!("failed to create askpass helper: {error}"))
             })?),
             None => None,
         };
         let mut command = Command::new("git");
         command
             .args(&args_vec)
+            // The timeout below drops the pending `output()` future. Without
+            // this, tokio leaves the child running, so a hung fetch or hook
+            // would outlive the timeout (and keep holding its locks).
+            .kill_on_drop(true)
             .current_dir(dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .env("GIT_TERMINAL_PROMPT", "0")
-            .env(
-                "GIT_SSH_COMMAND",
-                "ssh -o BatchMode=yes -o ConnectTimeout=5 -o ConnectionAttempts=1",
-            )
             .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
             .env("GIT_HTTP_LOW_SPEED_TIME", "10")
             .env("LANG", "C")
@@ -167,6 +193,9 @@ impl GitRunner {
             .env("GIT_SEQUENCE_EDITOR", "true");
         if !take_optional_locks {
             command.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        if remote && let Some(ssh) = self.ssh_command(dir).await {
+            command.env("GIT_SSH_COMMAND", ssh);
         }
         if let Some(askpass) = askpass.as_ref() {
             command
@@ -208,26 +237,81 @@ impl GitRunner {
         })
     }
 
+    /// The `GIT_SSH_COMMAND` to use for a remote operation in `dir`, built
+    /// on top of whatever SSH setup the user already has (see
+    /// `resolve_ssh_command`). Resolved once per repository: `core.sshCommand`
+    /// is per-repo config, and looking it up costs a process.
+    async fn ssh_command(&self, dir: &Path) -> Option<String> {
+        let cached = self
+            .ssh_commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(dir)
+            .cloned();
+        if let Some(resolved) = cached {
+            return resolved;
+        }
+
+        let env_command = std::env::var("GIT_SSH_COMMAND")
+            .ok()
+            .filter(|command| !command.trim().is_empty());
+        let git_ssh_set = std::env::var_os("GIT_SSH").is_some();
+        let configured = if env_command.is_none() && !git_ssh_set {
+            self.config_value(dir, "core.sshCommand").await
+        } else {
+            None
+        };
+        let resolved = resolve_ssh_command(env_command, git_ssh_set, configured);
+
+        self.ssh_commands
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(dir.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    /// `git config --get <key>` in `dir`; `None` when unset or on any error.
+    /// Bypasses `run_internal` on purpose: it is called from inside it.
+    async fn config_value(&self, dir: &Path, key: &str) -> Option<String> {
+        let output = timeout(
+            Duration::from_secs(10),
+            Command::new("git")
+                .args(["config", "--get", key])
+                .current_dir(dir)
+                .stdin(Stdio::null())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        (output.status.success() && !value.is_empty()).then_some(value)
+    }
+
+    /// Whether the current branch of `dir` tracks an upstream.
+    async fn upstream_configured(&self, dir: &Path) -> bool {
+        self.run_readonly(dir, ["rev-parse", "--abbrev-ref", "@{upstream}"])
+            .await
+            .is_ok()
+    }
+
+    /// Whether the current branch of the repository at `dir` tracks an
+    /// upstream. Errors when `dir` is not a repository at all, so callers
+    /// can tell "nothing to pull from" (skip) from "not a repo" (fail).
+    pub async fn has_upstream(&self, dir: &Path) -> Result<bool> {
+        self.run_readonly(dir, ["rev-parse", "--git-dir"]).await?;
+        Ok(self.upstream_configured(dir).await)
+    }
+
     pub async fn status_snapshot(&self, dir: &Path) -> Result<crate::git::RepositorySnapshot> {
         crate::git::RepositorySnapshot::load(self, dir).await
     }
 
-    pub async fn run_remote_action(&self, dir: &Path, action: RemoteAction) -> Result<String> {
-        self.run_remote_action_with_optional_credentials(dir, action, None)
-            .await
-    }
-
-    pub async fn run_remote_action_with_credentials(
-        &self,
-        dir: &Path,
-        action: RemoteAction,
-        credentials: &Credentials,
-    ) -> Result<String> {
-        self.run_remote_action_with_optional_credentials(dir, action, Some(credentials))
-            .await
-    }
-
-    async fn run_remote_action_with_optional_credentials(
+    /// Run a remote action. With `auto_stash`, a dirty tree is stashed first
+    /// and restored afterwards for the actions that refuse to run on one
+    /// (pull, merge, rebase) — see [`Self::run_remote_action_auto_stash`].
+    pub async fn run_remote_action(
         &self,
         dir: &Path,
         action: RemoteAction,
@@ -241,7 +325,12 @@ impl GitRunner {
                     // Override `pull.rebase` explicitly: this operation is
                     // advertised as fast-forward-only and must not silently
                     // become a rebase because of a repository or global config.
-                    &["pull", "--ff-only", "--no-rebase", "--stat", "--progress"],
+                    //
+                    // No `--progress`: output is captured, not shown live, and
+                    // that flag forces git to write `\r`-separated progress
+                    // frames into the (captured) stderr, which then end up in
+                    // the one-line result message.
+                    &["pull", "--ff-only", "--no-rebase", "--stat"],
                     credentials,
                 )
                 .await
@@ -256,21 +345,13 @@ impl GitRunner {
                     .await
             }
             RemoteAction::Rebase => {
-                self.run_args(
-                    dir,
-                    &["pull", "--rebase", "--stat", "--progress"],
-                    credentials,
-                )
-                .await
+                self.run_args(dir, &["pull", "--rebase", "--stat"], credentials)
+                    .await
             }
             RemoteAction::Push { force } => {
                 // A branch without an upstream can't plain-push; push with -u
                 // so the remote branch is created and tracking is set.
-                let has_upstream = self
-                    .run(dir, ["rev-parse", "--abbrev-ref", "@{upstream}"])
-                    .await
-                    .is_ok();
-                if has_upstream {
+                if self.upstream_configured(dir).await {
                     if force {
                         // `--force-with-lease` alone compares against the
                         // locally cached remote-tracking ref, which
@@ -292,15 +373,16 @@ impl GitRunner {
                     }
                 } else {
                     let remotes = self.run_simple(dir, ["remote"]).await.unwrap_or_default();
-                    let remote = remotes
-                        .lines()
-                        .map(str::trim)
-                        .filter(|l| !l.is_empty())
-                        .find(|&l| l == "origin")
-                        .or_else(|| remotes.lines().map(str::trim).find(|l| !l.is_empty()))
-                        .unwrap_or("origin")
-                        .to_string();
-                    let mut args = vec!["push", "-u", remote.as_str(), "HEAD"];
+                    let remote = if remotes.lines().any(|line| line.trim() == "origin") {
+                        "origin"
+                    } else {
+                        remotes
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .unwrap_or("origin")
+                    };
+                    let mut args = vec!["push", "-u", remote, "HEAD"];
                     if force {
                         args.push("--force-with-lease");
                         args.push("--force-if-includes");
@@ -317,16 +399,56 @@ impl GitRunner {
         args: &[&str],
         credentials: Option<&Credentials>,
     ) -> Result<String> {
-        let output = match credentials {
-            Some(credentials) => self.run_with_credentials(dir, args, credentials).await?,
-            None => self.run(dir, args).await?,
-        };
+        let output = self.run_internal(dir, args, credentials, true).await?;
         Ok(output.combined())
     }
 
-    pub async fn run_mode(&self, dir: &Path, mode: Mode) -> Result<String> {
-        self.run_remote_action(dir, RemoteAction::from_mode(mode))
-            .await
+    /// [`Self::run_remote_action`], wrapped in an auto-stash when `auto_stash`
+    /// is set and the action needs a clean tree.
+    ///
+    /// Uses `create_auto_stash`/`restore_auto_stash` rather than raw
+    /// `stash push`/`stash pop`: a clean tree produces no guard, so it can
+    /// never pop an unrelated, pre-existing stash entry — and a changed
+    /// stash stack at restore time (the user stashed something else while
+    /// the op was running) is reported instead of silently popping the wrong
+    /// entry. A failed restore keeps the stash and says so in the result.
+    pub async fn run_remote_action_auto_stash(
+        &self,
+        dir: &Path,
+        action: RemoteAction,
+        credentials: Option<&Credentials>,
+        auto_stash: bool,
+    ) -> Result<String> {
+        let guard = if auto_stash && action.needs_clean_tree() && self.is_dirty(dir).await? {
+            self.create_auto_stash(dir).await?
+        } else {
+            None
+        };
+        let Some(guard) = guard else {
+            return self.run_remote_action(dir, action, credentials).await;
+        };
+
+        let result = self.run_remote_action(dir, action, credentials).await;
+        let restored = self.restore_auto_stash(dir, guard).await;
+        match (result, restored) {
+            (Ok(message), Ok(_)) => Ok(format!("{message}\nauto-stash restored")),
+            (Ok(message), Err(error)) => Ok(format!(
+                "{message}\nauto-stash kept ({error}) — resolve manually"
+            )),
+            (Err(error), Ok(_)) => Err(error),
+            (Err(error), Err(restore_error)) => Err(AppError::Message(format!(
+                "{error}\n(auto-stash also kept: {restore_error})"
+            ))),
+        }
+    }
+
+    /// Whether the working tree has anything `stash push --include-untracked`
+    /// would take (modified, staged or untracked files).
+    async fn is_dirty(&self, dir: &Path) -> Result<bool> {
+        let output = self
+            .run_readonly(dir, ["status", "--porcelain", "--untracked-files=normal"])
+            .await?;
+        Ok(!output.stdout.is_empty())
     }
 
     pub async fn run_simple<const N: usize>(&self, dir: &Path, args: [&str; N]) -> Result<String> {
@@ -334,14 +456,25 @@ impl GitRunner {
         Ok(output.combined())
     }
 
-    pub async fn branch_list(&self, dir: &Path) -> Result<String> {
+    /// Local and remote-tracking branches, most recently committed first
+    /// (locals before remotes).
+    pub async fn branches(&self, dir: &Path) -> Result<Vec<BranchInfo>> {
+        let format = format!("--format={}", super::branch::FORMAT);
         let output = self
             .run_readonly(
                 dir,
-                ["branch", "--all", "--verbose", "--verbose", "--no-abbrev"],
+                [
+                    "for-each-ref",
+                    "--sort=-committerdate",
+                    format.as_str(),
+                    "refs/heads",
+                    "refs/remotes",
+                ],
             )
             .await?;
-        Ok(output.combined())
+        // `stdout`, not `combined()`: that trims, which would eat the blank
+        // `%(HEAD)` column of the first row.
+        Ok(parse_branches(&output.stdout))
     }
 
     pub async fn commit_log(&self, dir: &Path) -> Result<String> {
@@ -354,7 +487,7 @@ impl GitRunner {
                     "--graph",
                     "--oneline",
                     "--max-count",
-                    "20",
+                    "200",
                 ],
             )
             .await?;
@@ -378,7 +511,7 @@ impl GitRunner {
 
     pub async fn checkout_remote_branch(&self, dir: &Path, name: &str) -> Result<String> {
         let Some((_, local_branch)) = name.split_once('/') else {
-            return Err(AppError::Config(format!(
+            return Err(AppError::Message(format!(
                 "remote branch must be in remote/branch form: {name}"
             )));
         };
@@ -427,30 +560,20 @@ impl GitRunner {
         self.run_simple(dir, ["commit", "-m", message]).await
     }
 
-    pub async fn stash_push(&self, dir: &Path, message: Option<&str>) -> Result<String> {
-        match message {
-            Some(message) if !message.trim().is_empty() => {
-                self.run_simple(dir, ["stash", "push", "-m", message]).await
-            }
-            _ => self.run_simple(dir, ["stash", "push"]).await,
-        }
-    }
-
-    pub async fn stash_push_include_untracked(
+    pub async fn stash_push(
         &self,
         dir: &Path,
         message: Option<&str>,
+        include_untracked: bool,
     ) -> Result<String> {
-        match message {
-            Some(message) if !message.trim().is_empty() => {
-                self.run_simple(dir, ["stash", "push", "--include-untracked", "-m", message])
-                    .await
-            }
-            _ => {
-                self.run_simple(dir, ["stash", "push", "--include-untracked"])
-                    .await
-            }
+        let mut args = vec!["stash", "push"];
+        if include_untracked {
+            args.push("--include-untracked");
         }
+        if let Some(message) = message.filter(|message| !message.trim().is_empty()) {
+            args.extend(["-m", message]);
+        }
+        self.run_args(dir, &args, None).await
     }
 
     /// Stash a tree for an automatic operation, returning a guard only when
@@ -461,7 +584,7 @@ impl GitRunner {
     /// stash in that no-op case.
     pub async fn create_auto_stash(&self, dir: &Path) -> Result<Option<AutoStashGuard>> {
         let before = self.stash_oid(dir).await?;
-        self.stash_push_include_untracked(dir, Some("gitbatch auto-stash"))
+        self.stash_push(dir, Some("gitbatch auto-stash"), true)
             .await?;
         let after = self.stash_oid(dir).await?;
 
@@ -509,19 +632,27 @@ impl GitRunner {
             .await
     }
 
-    pub async fn worktree_add(
-        &self,
-        dir: &Path,
-        path: &Path,
-        branch: &str,
-        create_new: bool,
-    ) -> Result<String> {
+    /// Add a linked worktree at `path` on `branch`: the existing local
+    /// branch of that name if there is one, a new branch (from HEAD) if not.
+    pub async fn worktree_add(&self, dir: &Path, path: &Path, branch: &str) -> Result<String> {
         let path_string = path_to_string(path);
-        if create_new {
-            self.run_simple(dir, ["worktree", "add", "-b", branch, &path_string])
+        let exists = self
+            .run_readonly(
+                dir,
+                [
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ],
+            )
+            .await
+            .is_ok();
+        if exists {
+            self.run_simple(dir, ["worktree", "add", &path_string, branch])
                 .await
         } else {
-            self.run_simple(dir, ["worktree", "add", &path_string, branch])
+            self.run_simple(dir, ["worktree", "add", "-b", branch, &path_string])
                 .await
         }
     }
@@ -581,39 +712,21 @@ impl GitRunner {
         if upstream.is_empty() {
             return false;
         }
-        let pure_ff = self
-            .run_readonly(dir, ["merge-base", "--is-ancestor", "HEAD", upstream])
-            .await
-            .is_ok();
-        if !pure_ff {
-            return false;
-        }
+        // Whether HEAD is an ancestor of upstream, i.e. no divergence.
+        let is_ancestor = self.run_readonly(dir, ["merge-base", "--is-ancestor", "HEAD", upstream]);
         if clean {
-            return true;
+            return is_ancestor.await.is_ok();
         }
 
         // Dirty tree: a fast-forward still fails if an incoming path
-        // overlaps a locally modified, staged, or untracked path. Query all
-        // four NUL-delimited path lists concurrently — a serial loop would
-        // stall the safety check for the sum of four git round-trips.
-        let (unstaged, staged, untracked, incoming) = tokio::join!(
-            self.run_readonly(dir, ["diff", "-z", "--name-only"]),
-            self.run_readonly(dir, ["diff", "-z", "--cached", "--name-only"]),
-            self.run_readonly(dir, ["ls-files", "-z", "--others", "--exclude-standard"]),
-            self.run_readonly(dir, ["diff", "-z", "--name-only", "HEAD", upstream]),
-        );
-        let (Ok(unstaged), Ok(staged), Ok(untracked), Ok(incoming)) =
-            (unstaged, staged, untracked, incoming)
-        else {
-            return false;
-        };
-
-        let incoming_paths = parse_nul_list(&incoming.stdout);
-        let mut local_paths = parse_nul_list(&unstaged.stdout);
-        local_paths.extend(parse_nul_list(&staged.stdout));
-        local_paths.extend(parse_nul_list(&untracked.stdout));
-
-        local_paths.is_disjoint(&incoming_paths)
+        // overlaps a locally modified, staged, or untracked path. Rather than
+        // re-deriving that from four path lists, ask git's own two-tree
+        // merge: `read-tree -m -u -n HEAD <upstream>` applies exactly the
+        // checks the real fast-forward will (including "untracked file would
+        // be overwritten") and, with `-n`, changes neither index nor files.
+        let would_apply = self.run_readonly(dir, ["read-tree", "-m", "-u", "-n", "HEAD", upstream]);
+        let (is_ancestor, would_apply) = tokio::join!(is_ancestor, would_apply);
+        is_ancestor.is_ok() && would_apply.is_ok()
     }
 
     fn trace_command(&self, dir: &Path, command: &str, code: Option<i32>, output: &str) {
@@ -636,7 +749,7 @@ impl GitRunner {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteAction {
     Fetch,
     /// Pull with fast-forward only (fails if branches diverge)
@@ -660,8 +773,14 @@ impl RemoteAction {
         }
     }
 
-    pub fn is_push(&self) -> bool {
+    pub fn is_push(self) -> bool {
         matches!(self, Self::Push { .. })
+    }
+
+    /// Whether git refuses to run this action on a dirty working tree (and
+    /// auto-stash therefore applies).
+    pub fn needs_clean_tree(self) -> bool {
+        matches!(self, Self::PullFfOnly | Self::Merge | Self::Rebase)
     }
 }
 
@@ -704,31 +823,99 @@ impl Drop for AskPassScript {
     }
 }
 
-fn looks_like_credential_prompt(output: &str) -> bool {
-    static PROMPTS: std::sync::LazyLock<Vec<Regex>> = std::sync::LazyLock::new(|| {
-        vec![
-            Regex::new(r"Password:").unwrap(),
-            Regex::new(r".+['’]s password:").unwrap(),
-            Regex::new(r"Password\s*for\s*'.+':").unwrap(),
-            Regex::new(r"Username\s*for\s*'.+':").unwrap(),
-            Regex::new(r"Enter\s*passphrase\s*for\s*key\s*'.+':").unwrap(),
-            Regex::new(r"Enter\s*PIN\s*for\s*.+\s*key\s*.+:").unwrap(),
-            Regex::new(r".*2FA Token.*").unwrap(),
-        ]
-    });
+/// Subcommands that open a network connection and so draw from the (much
+/// smaller) remote concurrency pool.
+fn is_remote_subcommand(subcommand: &str) -> bool {
+    matches!(
+        subcommand,
+        "fetch" | "pull" | "push" | "clone" | "ls-remote"
+    )
+}
 
-    PROMPTS.iter().any(|pattern| pattern.is_match(output))
+/// Append [`SSH_BATCH_OPTIONS`] to `command`, but only when it really is
+/// `ssh`: a wrapper script or another client (plink, …) may not understand
+/// `-o`, and breaking the user's own SSH setup is worse than leaving a
+/// prompt-capable command alone.
+fn with_batch_options(command: &str) -> String {
+    let program = command
+        .split_whitespace()
+        .next()
+        .map(|word| word.trim_matches(['"', '\'']))
+        .and_then(|word| Path::new(word).file_name())
+        .map(|name| name.to_string_lossy().to_lowercase());
+    match program.as_deref() {
+        Some("ssh" | "ssh.exe") => format!("{command} {SSH_BATCH_OPTIONS}"),
+        _ => command.to_string(),
+    }
+}
+
+/// Decide what to export as `GIT_SSH_COMMAND` for a remote operation.
+///
+/// Exporting a fixed command unconditionally would override — git gives the
+/// environment variable precedence — the user's own `GIT_SSH_COMMAND`,
+/// `GIT_SSH` and per-repo `core.sshCommand`, breaking deploy-key and
+/// multi-account setups. So build on what exists instead:
+///
+/// 1. the user's `GIT_SSH_COMMAND`, 2. their `GIT_SSH` (left alone: it is a
+///    bare program path, so options can't be appended), 3. `core.sshCommand`,
+///    4. plain `ssh`.
+fn resolve_ssh_command(
+    env_command: Option<String>,
+    git_ssh_set: bool,
+    configured: Option<String>,
+) -> Option<String> {
+    if let Some(command) = env_command {
+        return Some(with_batch_options(&command));
+    }
+    if git_ssh_set {
+        return None;
+    }
+    Some(match configured {
+        Some(command) => with_batch_options(&command),
+        None => format!("ssh {SSH_BATCH_OPTIONS}"),
+    })
+}
+
+/// Whether git/ssh output is an interactive credential prompt we could not
+/// answer (stdin is closed), as opposed to an ordinary failure.
+fn looks_like_credential_prompt(output: &str) -> bool {
+    output.contains("Password:")
+        || output.contains("2FA Token")
+        || output.lines().any(is_credential_prompt_line)
+}
+
+fn is_credential_prompt_line(line: &str) -> bool {
+    // ssh: `user@host's password:` — something must precede the apostrophe.
+    let ssh_password = ["'s password:", "\u{2019}s password:"]
+        .iter()
+        .any(|needle| line.find(needle).is_some_and(|at| at > 0));
+    // git: `Username for 'https://host':`, `Password for 'https://u@host':`
+    // ssh: `Enter passphrase for key '/path/to/key':` — a non-empty quoted
+    // target, then the closing `':`.
+    let quoted_target = [
+        "Username for '",
+        "Password for '",
+        "Enter passphrase for key '",
+    ]
+    .iter()
+    .any(|lead| {
+        line.find(lead).is_some_and(|at| {
+            line[at + lead.len()..]
+                .find("':")
+                .is_some_and(|end| end > 0)
+        })
+    });
+    // PKCS#11/smartcard: `Enter PIN for <token> key <name>:`.
+    let pin = line.find("Enter PIN for").is_some_and(|at| {
+        let rest = &line[at + "Enter PIN for".len()..];
+        rest.find("key")
+            .is_some_and(|key| rest[key + 3..].rfind(':').is_some_and(|colon| colon > 0))
+    });
+    ssh_password || quoted_target || pin
 }
 
 fn path_to_string(path: &Path) -> String {
     path.to_string_lossy().into_owned()
-}
-
-/// Split NUL-delimited `git … -z` output into a path set. NUL-delimiting
-/// (rather than the newline-delimited default) is what keeps this correct
-/// for paths containing newlines and other unusual bytes.
-fn parse_nul_list(output: &str) -> HashSet<&str> {
-    output.split('\0').filter(|p| !p.is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -748,9 +935,57 @@ mod tests {
             .create_branch(repo.path(), "feature/test")
             .await
             .unwrap();
-        let branches = runner.branch_list(repo.path()).await.unwrap();
+        let branches = runner.branches(repo.path()).await.unwrap();
 
-        assert!(branches.contains("feature/test"));
+        assert!(
+            branches
+                .iter()
+                .any(|b| b.name == "feature/test" && !b.is_remote)
+        );
+    }
+
+    #[tokio::test]
+    async fn branches_lists_locals_first_with_tracking_and_marks_the_current_one() {
+        let (_root, clone) = init_repo_with_origin();
+        let runner = GitRunner::default();
+        git(&clone, ["branch", "side"]);
+        git(&clone, ["push", "origin", "side"]);
+
+        let branches = runner.branches(&clone).await.unwrap();
+
+        let current: Vec<_> = branches.iter().filter(|b| b.is_current).collect();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].upstream.as_deref(), Some("origin/main"));
+        let first_remote = branches.iter().position(|b| b.is_remote).unwrap();
+        assert!(
+            branches[..first_remote].iter().all(|b| !b.is_remote),
+            "locals first"
+        );
+        assert!(branches[first_remote..].iter().all(|b| b.is_remote));
+        assert!(
+            !branches.iter().any(|b| b.name.ends_with("/HEAD")),
+            "symbolic refs are dropped: {branches:?}"
+        );
+        assert!(
+            branches
+                .iter()
+                .all(|b| b.subject == "initial" && !b.date.is_empty()),
+            "{branches:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn branches_of_a_repository_without_commits_is_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        git(dir.path(), ["init", "-q", "-b", "main"]);
+
+        assert!(
+            GitRunner::default()
+                .branches(dir.path())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -760,7 +995,7 @@ mod tests {
         fs::write(repo.path().join("tracked.txt"), "changed\n").unwrap();
 
         runner
-            .stash_push(repo.path(), Some("savepoint"))
+            .stash_push(repo.path(), Some("savepoint"), false)
             .await
             .unwrap();
         let after_stash = runner.status_text(repo.path()).await.unwrap();
@@ -778,7 +1013,7 @@ mod tests {
         fs::write(repo.path().join("new.txt"), "new\n").unwrap();
 
         runner
-            .stash_push_include_untracked(repo.path(), Some("savepoint"))
+            .stash_push(repo.path(), Some("savepoint"), true)
             .await
             .unwrap();
         let after_stash = runner.status_text(repo.path()).await.unwrap();
@@ -795,7 +1030,7 @@ mod tests {
         let runner = GitRunner::default();
         fs::write(repo.path().join("tracked.txt"), "saved first\n").unwrap();
         runner
-            .stash_push(repo.path(), Some("user savepoint"))
+            .stash_push(repo.path(), Some("user savepoint"), false)
             .await
             .unwrap();
         let existing = runner.stash_oid(repo.path()).await.unwrap();
@@ -859,7 +1094,7 @@ mod tests {
         // runs (e.g. the user manually stashed while the op was in flight).
         fs::write(repo.path().join("other.txt"), "unrelated\n").unwrap();
         runner
-            .stash_push_include_untracked(repo.path(), Some("someone else's stash"))
+            .stash_push(repo.path(), Some("someone else's stash"), true)
             .await
             .unwrap();
 
@@ -886,11 +1121,12 @@ mod tests {
         let worktree_path = repo.path().parent().unwrap().join("repo.feature-test");
 
         runner
-            .worktree_add(repo.path(), &worktree_path, "feature/test", true)
+            .worktree_add(repo.path(), &worktree_path, "feature/test")
             .await
             .unwrap();
         let listing = runner.worktree_list(repo.path()).await.unwrap();
         assert!(listing.contains(worktree_path.to_string_lossy().as_ref()));
+        assert!(listing.contains("refs/heads/feature/test"), "{listing}");
 
         runner
             .worktree_remove(repo.path(), &worktree_path)
@@ -898,6 +1134,90 @@ mod tests {
             .unwrap();
         let listing = runner.worktree_list(repo.path()).await.unwrap();
         assert!(!listing.contains(worktree_path.to_string_lossy().as_ref()));
+    }
+
+    #[tokio::test]
+    async fn worktree_add_reuses_an_existing_branch_instead_of_failing() {
+        let repo = init_repo();
+        let runner = GitRunner::default();
+        runner.run(repo.path(), ["branch", "topic"]).await.unwrap();
+        let tip = runner
+            .run_simple(repo.path(), ["rev-parse", "topic"])
+            .await
+            .unwrap();
+        let worktree_path = repo.path().parent().unwrap().join("repo.topic-reuse");
+
+        runner
+            .worktree_add(repo.path(), &worktree_path, "topic")
+            .await
+            .unwrap();
+
+        let head = runner
+            .run_simple(&worktree_path, ["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(head.trim(), tip.trim(), "checked out the existing branch");
+        let branch = runner
+            .run_simple(&worktree_path, ["branch", "--show-current"])
+            .await
+            .unwrap();
+        assert_eq!(branch.trim(), "topic");
+        runner
+            .worktree_remove(repo.path(), &worktree_path)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn worktree_add_on_a_branch_checked_out_elsewhere_reports_git_error() {
+        let repo = init_repo();
+        let runner = GitRunner::default();
+        let current = runner
+            .run_simple(repo.path(), ["branch", "--show-current"])
+            .await
+            .unwrap();
+        let worktree_path = repo.path().parent().unwrap().join("repo.same-branch");
+
+        let error = runner
+            .worktree_add(repo.path(), &worktree_path, current.trim())
+            .await
+            .unwrap_err()
+            .summary();
+
+        assert!(error.contains("already"), "{error}");
+        assert!(!worktree_path.exists());
+    }
+
+    #[test]
+    fn credential_prompts_are_recognised() {
+        for prompt in [
+            "Password: ",
+            "Username for 'https://github.com': ",
+            "Password for 'https://user@example.com': ",
+            "user@host's password: ",
+            "user@host\u{2019}s password: ",
+            "Enter passphrase for key '/home/u/.ssh/id_ed25519': ",
+            "Enter PIN for 'smartcard' key /usr/lib/opensc-pkcs11.so:",
+            "Verification code (2FA Token): ",
+            "fatal: could not read Username\nUsername for 'https://host': ",
+        ] {
+            assert!(looks_like_credential_prompt(prompt), "{prompt:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_failures_are_not_credential_prompts() {
+        for output in [
+            "",
+            "fatal: unable to access 'https://x/': Could not resolve host: x",
+            "git@github.com: Permission denied (publickey).",
+            "remote: Invalid username or password.\nfatal: Authentication failed for 'https://x/'",
+            "error: Your local changes would be overwritten by merge.",
+            "Username for '': ",
+            "'s password:",
+        ] {
+            assert!(!looks_like_credential_prompt(output), "{output:?}");
+        }
     }
 
     /// A repo cloned from a local bare origin, with `main` pushed and tracking.
@@ -930,8 +1250,8 @@ mod tests {
             .await
             .unwrap();
         git(&clone, ["fetch", "--prune"]);
-        let branches = runner.branch_list(&clone).await.unwrap();
-        assert!(!branches.contains("origin/zap"));
+        let branches = runner.branches(&clone).await.unwrap();
+        assert!(!branches.iter().any(|b| b.name == "remotes/origin/zap"));
     }
 
     #[tokio::test]
@@ -941,7 +1261,7 @@ mod tests {
         git(&clone, ["checkout", "-b", "feature"]);
 
         runner
-            .run_remote_action(&clone, RemoteAction::Push { force: false })
+            .run_remote_action(&clone, RemoteAction::Push { force: false }, None)
             .await
             .unwrap();
 
@@ -950,8 +1270,38 @@ mod tests {
             .await
             .unwrap();
         assert!(upstream.contains("origin/feature"), "{upstream}");
-        let branches = runner.branch_list(&clone).await.unwrap();
-        assert!(branches.contains("remotes/origin/feature"));
+        let branches = runner.branches(&clone).await.unwrap();
+        assert!(branches.iter().any(|b| b.name == "remotes/origin/feature"));
+        let local = branches.iter().find(|b| b.name == "feature").unwrap();
+        assert_eq!(local.upstream.as_deref(), Some("origin/feature"));
+    }
+
+    /// `git pull --progress` forces `\r`-separated progress frames into the
+    /// captured stderr even when it isn't a terminal; those leaked into the
+    /// one-line result message shown in the repo table.
+    #[tokio::test]
+    async fn pull_message_is_free_of_progress_frames() {
+        let (root, clone) = init_repo_with_origin();
+        let runner = GitRunner::default();
+        let other = root.path().join("other");
+        git(root.path(), ["clone", "origin.git", "other"]);
+        git(&other, ["config", "user.name", "gitbatch"]);
+        git(&other, ["config", "user.email", "gitbatch@example.invalid"]);
+        fs::write(other.join("remote.txt"), "remote update\n").unwrap();
+        git(&other, ["add", "."]);
+        git(&other, ["commit", "-m", "remote update"]);
+        git(&other, ["push", "origin", "main"]);
+
+        let message = runner
+            .run_remote_action(&clone, RemoteAction::PullFfOnly, None)
+            .await
+            .unwrap();
+
+        assert!(message.contains("remote.txt"), "{message}");
+        assert!(
+            !message.contains('\r'),
+            "progress frames leaked into the message: {message:?}"
+        );
     }
 
     #[tokio::test]
@@ -1000,7 +1350,7 @@ mod tests {
         let remote_head = git_output(&other, ["rev-parse", "HEAD"]);
 
         let result = runner
-            .run_remote_action(&clone, RemoteAction::Push { force: true })
+            .run_remote_action(&clone, RemoteAction::Push { force: true }, None)
             .await;
 
         assert!(result.is_err(), "a stale lease must reject the force push");
@@ -1048,7 +1398,7 @@ mod tests {
         );
 
         let result = runner
-            .run_remote_action(&clone, RemoteAction::Push { force: true })
+            .run_remote_action(&clone, RemoteAction::Push { force: true }, None)
             .await;
 
         assert!(
@@ -1111,6 +1461,70 @@ mod tests {
             runner.fast_forward_safe(&clone, "origin/main", false).await,
             "a non-overlapping local edit must not block a fast-forward"
         );
+    }
+
+    /// `fast_forward_safe` must agree with what git itself would do, for
+    /// every kind of local state: it is a prediction of `merge --ff-only`.
+    #[tokio::test]
+    async fn fast_forward_safe_agrees_with_a_real_ff_only_merge() {
+        type Setup = fn(&Path);
+        let scenarios: [(&str, Setup); 7] = [
+            ("clean", |_| {}),
+            ("unstaged edit elsewhere", |d| {
+                fs::write(d.join("untouched.txt"), "local\n").unwrap();
+            }),
+            ("unstaged edit of incoming file", |d| {
+                fs::write(d.join("tracked.txt"), "local\n").unwrap();
+            }),
+            ("staged edit elsewhere", |d| {
+                fs::write(d.join("untouched.txt"), "local\n").unwrap();
+                git(d, ["add", "untouched.txt"]);
+            }),
+            ("staged edit of incoming file", |d| {
+                fs::write(d.join("tracked.txt"), "local\n").unwrap();
+                git(d, ["add", "tracked.txt"]);
+            }),
+            ("untracked file elsewhere", |d| {
+                fs::write(d.join("scratch.txt"), "local\n").unwrap();
+            }),
+            ("untracked file colliding with incoming", |d| {
+                fs::write(d.join("incoming.txt"), "local\n").unwrap();
+            }),
+        ];
+
+        for (name, setup) in scenarios {
+            let (root, clone) = init_repo_with_origin();
+            fs::write(clone.join("untouched.txt"), "base\n").unwrap();
+            git(&clone, ["add", "untouched.txt"]);
+            git(&clone, ["commit", "-m", "add untouched.txt"]);
+            git(&clone, ["push", "origin", "main"]);
+
+            let other = root.path().join("other");
+            git(root.path(), ["clone", "origin.git", "other"]);
+            git(&other, ["config", "user.name", "gitbatch"]);
+            git(&other, ["config", "user.email", "gitbatch@example.invalid"]);
+            fs::write(other.join("tracked.txt"), "remote\n").unwrap();
+            fs::write(other.join("incoming.txt"), "remote\n").unwrap();
+            git(&other, ["add", "."]);
+            git(&other, ["commit", "-m", "remote changes"]);
+            git(&other, ["push", "origin", "main"]);
+            git(&clone, ["fetch", "origin"]);
+            setup(&clone);
+
+            let dirty = !git_output(&clone, ["status", "--porcelain"]).is_empty();
+            let predicted = GitRunner::default()
+                .fast_forward_safe(&clone, "origin/main", !dirty)
+                .await;
+            let actual = Command::new("git")
+                .args(["merge", "--ff-only", "origin/main"])
+                .current_dir(&clone)
+                .output()
+                .unwrap()
+                .status
+                .success();
+
+            assert_eq!(predicted, actual, "scenario: {name}");
+        }
     }
 
     #[tokio::test]
@@ -1183,6 +1597,229 @@ mod tests {
         assert!(
             !status.contains("tracked.txt"),
             "hard reset discards changes"
+        );
+    }
+
+    // ── concurrency pools ─────────────────────────────────────────────────────
+
+    #[test]
+    fn only_network_subcommands_use_the_remote_pool() {
+        for remote in ["fetch", "pull", "push", "clone", "ls-remote"] {
+            assert!(is_remote_subcommand(remote), "{remote}");
+        }
+        for local in [
+            "status", "log", "merge", "rebase", "stash", "config", "branch",
+        ] {
+            assert!(!is_remote_subcommand(local), "{local}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_commands_queue_behind_the_remote_limit_but_local_ones_do_not() {
+        let repo = init_repo();
+        let runner = GitRunner::default();
+        let exhausted = runner
+            .limits
+            .remote
+            .acquire_many(REMOTE_CONCURRENCY as u32)
+            .await
+            .unwrap();
+
+        // Local work is not held up by a saturated remote pool.
+        runner
+            .run_simple(repo.path(), ["status", "--short"])
+            .await
+            .unwrap();
+
+        let fetch = runner.run(repo.path(), ["fetch"]);
+        tokio::pin!(fetch);
+        assert!(
+            timeout(Duration::from_millis(150), &mut fetch)
+                .await
+                .is_err(),
+            "a fetch must wait for a free remote slot"
+        );
+
+        drop(exhausted);
+        // Outcome is irrelevant (the repo has no remote); it must just run.
+        timeout(Duration::from_secs(10), fetch)
+            .await
+            .expect("the fetch proceeds once a slot is free")
+            .ok();
+    }
+
+    // ── SSH command ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn ssh_command_builds_on_the_users_own_setup() {
+        let batch = SSH_BATCH_OPTIONS;
+        // The user's GIT_SSH_COMMAND wins over core.sshCommand and is extended.
+        assert_eq!(
+            resolve_ssh_command(
+                Some("ssh -i ~/.ssh/work".into()),
+                false,
+                Some("ssh -i ignored".into())
+            ),
+            Some(format!("ssh -i ~/.ssh/work {batch}"))
+        );
+        // GIT_SSH is a bare program path: options can't be added, so leave it.
+        assert_eq!(
+            resolve_ssh_command(None, true, Some("ssh -i k".into())),
+            None
+        );
+        // Per-repo core.sshCommand (deploy keys, multi-account setups).
+        assert_eq!(
+            resolve_ssh_command(None, false, Some("ssh -i /keys/deploy".into())),
+            Some(format!("ssh -i /keys/deploy {batch}"))
+        );
+        // Nothing configured: plain ssh.
+        assert_eq!(
+            resolve_ssh_command(None, false, None),
+            Some(format!("ssh {batch}"))
+        );
+    }
+
+    #[test]
+    fn non_ssh_commands_are_left_untouched() {
+        for command in [
+            "plink -batch -i key",
+            "/opt/wrap.sh --flag",
+            "my-ssh-wrapper",
+        ] {
+            assert_eq!(with_batch_options(command), command);
+        }
+        assert_eq!(
+            with_batch_options("/usr/bin/ssh -p 2222"),
+            format!("/usr/bin/ssh -p 2222 {SSH_BATCH_OPTIONS}")
+        );
+    }
+
+    /// End to end: a repo's own `core.sshCommand` (here a stub that records
+    /// its arguments) must still be used for remote operations, with the
+    /// batch-mode options added — it used to be silently overridden.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fetch_uses_the_repos_core_ssh_command_plus_batch_options() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
+            return; // The environment would legitimately take precedence.
+        }
+        let repo = init_repo();
+        let stub_dir = tempfile::tempdir().unwrap();
+        let stub = stub_dir.path().join("ssh");
+        let log = stub_dir.path().join("args.log");
+        fs::write(
+            &stub,
+            format!("#!/bin/sh\necho \"$@\" > '{}'\nexit 1\n", log.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        git(
+            repo.path(),
+            ["remote", "add", "origin", "ssh://example.invalid/x.git"],
+        );
+        git(
+            repo.path(),
+            [
+                "config",
+                "core.sshCommand",
+                &format!("{} -i deploy-key-marker", stub.display()),
+            ],
+        );
+
+        let result = GitRunner::default().run(repo.path(), ["fetch"]).await;
+
+        assert!(result.is_err(), "the stub always fails the connection");
+        let recorded = fs::read_to_string(&log).expect("the repo's own ssh command was used");
+        assert!(recorded.contains("deploy-key-marker"), "{recorded}");
+        assert!(recorded.contains("BatchMode=yes"), "{recorded}");
+    }
+
+    // ── auto-stash around a remote action ─────────────────────────────────────
+
+    /// Push a new file to `origin` from a second clone.
+    fn push_from_other_clone(root: &TempDir, file: &str, content: &str) {
+        let other = root.path().join("other");
+        if !other.exists() {
+            git(root.path(), ["clone", "origin.git", "other"]);
+            git(&other, ["config", "user.name", "gitbatch"]);
+            git(&other, ["config", "user.email", "gitbatch@example.invalid"]);
+        }
+        fs::write(other.join(file), content).unwrap();
+        git(&other, ["add", "."]);
+        git(&other, ["commit", "-m", &format!("update {file}")]);
+        git(&other, ["push", "origin", "main"]);
+    }
+
+    #[tokio::test]
+    async fn auto_stash_pull_restores_a_dirty_tree() {
+        let (root, clone) = init_repo_with_origin();
+        let runner = GitRunner::default();
+        push_from_other_clone(&root, "remote.txt", "remote\n");
+        fs::write(clone.join("local.txt"), "my untracked work\n").unwrap();
+
+        let message = runner
+            .run_remote_action_auto_stash(&clone, RemoteAction::PullFfOnly, None, true)
+            .await
+            .unwrap();
+
+        assert!(message.ends_with("auto-stash restored"), "{message}");
+        assert!(clone.join("remote.txt").exists(), "the pull happened");
+        assert_eq!(
+            fs::read_to_string(clone.join("local.txt")).unwrap(),
+            "my untracked work\n"
+        );
+        assert_eq!(
+            runner.run_simple(&clone, ["stash", "list"]).await.unwrap(),
+            "",
+            "the auto-stash must be gone after a successful restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_stash_keeps_the_entry_when_restoring_conflicts() {
+        let (root, clone) = init_repo_with_origin();
+        let runner = GitRunner::default();
+        push_from_other_clone(&root, "tracked.txt", "remote version\n");
+        fs::write(clone.join("tracked.txt"), "local version\n").unwrap();
+
+        let message = runner
+            .run_remote_action_auto_stash(&clone, RemoteAction::PullFfOnly, None, true)
+            .await
+            .unwrap();
+
+        assert!(message.contains("auto-stash kept"), "{message}");
+        let stashes = runner.run_simple(&clone, ["stash", "list"]).await.unwrap();
+        assert!(stashes.contains("gitbatch auto-stash"), "{stashes}");
+    }
+
+    #[tokio::test]
+    async fn auto_stash_leaves_a_clean_tree_and_other_actions_alone() {
+        let (root, clone) = init_repo_with_origin();
+        let runner = GitRunner::default();
+        push_from_other_clone(&root, "remote.txt", "remote\n");
+
+        let message = runner
+            .run_remote_action_auto_stash(&clone, RemoteAction::PullFfOnly, None, true)
+            .await
+            .unwrap();
+        assert!(!message.contains("auto-stash"), "{message}");
+        assert_eq!(
+            runner.run_simple(&clone, ["stash", "list"]).await.unwrap(),
+            ""
+        );
+
+        // A push never needs a clean tree, so even a dirty one is not stashed.
+        fs::write(clone.join("dirty.txt"), "x\n").unwrap();
+        runner
+            .run_remote_action_auto_stash(&clone, RemoteAction::Push { force: false }, None, true)
+            .await
+            .unwrap();
+        assert!(clone.join("dirty.txt").exists());
+        assert_eq!(
+            runner.run_simple(&clone, ["stash", "list"]).await.unwrap(),
+            ""
         );
     }
 

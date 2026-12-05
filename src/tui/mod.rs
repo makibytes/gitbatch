@@ -1,828 +1,48 @@
 use std::{
     cmp::Ordering,
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     fmt::Write as _,
     io,
     path::{Path, PathBuf},
-    process::Command,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use crossterm::{
-    event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
-    },
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
-use futures::{StreamExt, future, stream};
-use ratatui::{
-    DefaultTerminal,
-    prelude::*,
-    widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Table},
-};
+use futures::{StreamExt, stream};
+use ratatui::DefaultTerminal;
 use tokio::sync::mpsc;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::{
-    Result,
+    AppError, Result,
     config::AppConfig,
-    git::{Credentials, GitRunner, RemoteAction, RepositorySnapshot, worker_limit},
+    git::{GitRunner, RemoteAction, RepositorySnapshot, worker_limit},
     mode::Mode,
 };
 
-mod text;
-use text::{
-    filter_tracked_remotes, next_char_boundary, parse_branch_name, parse_branch_names,
-    prev_char_boundary, remote_short_ref, validate_branch_name, word_back_start,
-};
-
-mod worktree;
-use worktree::{
-    WorktreeOp, WtDisplayRow, default_worktree_path, parse_worktree_listing, run_worktree_op,
-};
-
+mod bindings;
 mod draw;
-use draw::{display_action, draw};
-
 mod keys;
-
-// ── Constants ─────────────────────────────────────────────────────────────────
-
-const MIN_WIDTH: u16 = 50;
-const MIN_HEIGHT: u16 = 8;
-const TICK_MS: u64 = 80;
-const REFRESH_SECS: u64 = 30;
-const MAIN_PAGE_JUMP: isize = 10;
-
-/// Minimum column budget the status bar's center status (repo/branch/dirty
-/// info) must keep after the mode badge and the right-hand key hint. Below
-/// this, `fit_hint` steps down to a shorter hint tier instead of letting the
-/// center status get squeezed to nothing.
-const STATUS_CENTER_FLOOR: usize = 20;
-
-const SPINNER: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
-const ICON_QUEUED: &str = "●";
-const ICON_SUCCESS: &str = "✓";
-const ICON_FAIL: &str = "✗";
-const ICON_CONFLICT: &str = "⚠";
-const ICON_LOCAL: &str = "~";
-const ICON_AHEAD: &str = "↖";
-const ICON_BEHIND: &str = "↘";
-const ICON_CURSOR: &str = "›";
-
-const SYM_PULL: &str = "↓";
-const SYM_MERGE: &str = "↣";
-const SYM_REBASE: &str = "↯";
-const SYM_PUSH: &str = "↑";
-const SYM_FETCH: &str = "↺";
-
-// ── Color palette ─────────────────────────────────────────────────────────────
-
-const C_BORDER: Color = Color::Rgb(70, 70, 90);
-const C_TITLE_BG: Color = Color::Rgb(62, 35, 150);
-const C_TITLE_FG: Color = Color::White;
-
-const C_MODE_PULL_BG: Color = Color::Rgb(21, 101, 192);
-const C_MODE_MERGE_BG: Color = Color::Rgb(0, 150, 136);
-const C_MODE_REBASE_BG: Color = Color::Rgb(46, 125, 50);
-const C_MODE_PUSH_BG: Color = Color::Rgb(230, 190, 40);
-const C_MODE_FETCH_BG: Color = Color::Rgb(21, 101, 192);
-const C_MODE_DARK_FG: Color = Color::Rgb(27, 27, 27);
-const C_MODE_LIGHT_FG: Color = Color::White;
-
-const C_SUCCESS_FG: Color = Color::Rgb(102, 187, 106);
-const C_FAIL_FG: Color = Color::Rgb(239, 83, 80);
-const C_QUEUED_FG: Color = Color::Rgb(66, 165, 245);
-const C_WORKING_FG: Color = Color::Rgb(38, 198, 218);
-const C_CONFLICT_FG: Color = Color::Rgb(180, 115, 55);
-const C_LOCAL_FG: Color = Color::Rgb(255, 213, 79);
-const C_NO_UPSTREAM_FG: Color = Color::Rgb(110, 110, 130);
-const C_CREDS_FG: Color = Color::Rgb(171, 71, 188);
-const C_HELP_FG: Color = Color::Rgb(140, 140, 160);
-const C_DIM_FG: Color = Color::Rgb(90, 90, 110);
-const C_NET_FG: Color = Color::Rgb(130, 140, 150);
-
-const C_SEL_DEFAULT_BG: Color = Color::Rgb(21, 101, 192);
-const C_SEL_SUCCESS_BG: Color = Color::Rgb(27, 94, 32);
-const C_SEL_FAIL_BG: Color = Color::Rgb(183, 28, 28);
-const C_SEL_CONFLICT_BG: Color = Color::Rgb(120, 68, 0);
-const C_SEL_LOCAL_BG: Color = Color::Rgb(130, 100, 0);
-const C_SEL_NO_UPSTREAM_BG: Color = Color::Rgb(55, 55, 70);
-const C_SEL_CREDS_BG: Color = Color::Rgb(74, 20, 140);
-const C_SEL_WORKING_BG: Color = Color::Rgb(0, 105, 120);
-const C_SEL_QUEUED_BG: Color = Color::Rgb(13, 71, 161);
-
-const C_POPUP_BG: Color = Color::Rgb(18, 18, 28);
-const C_POPUP_BORDER: Color = Color::Rgb(100, 60, 200);
-const C_POPUP_TITLE: Color = Color::Rgb(180, 140, 255);
-const C_SECTION_HDR: Color = Color::Rgb(130, 100, 230);
-const C_KEY_FG: Color = Color::Rgb(100, 180, 255);
-const C_BRANCH_CUR: Color = Color::Rgb(77, 182, 172);
-const C_GAUGE_FG: Color = Color::Rgb(100, 60, 200);
-const C_GAUGE_BG: Color = Color::Rgb(40, 35, 55);
-
-const C_AHEAD_FG: Color = Color::Rgb(102, 217, 131); // vibrant green — commits to push
-const C_BEHIND_FG: Color = Color::Rgb(255, 183, 77); // amber — commits to pull
-const C_AGE_FG: Color = Color::Rgb(95, 95, 115); // muted — relative age column
-const C_STASH_FG: Color = Color::Rgb(150, 100, 200); // muted purple — stash count badge
-const C_NOTICE_FG: Color = Color::Rgb(179, 157, 219); // lavender — transient status-bar notice
-
-// ── Local (non-remote) action types ──────────────────────────────────────────
-
-#[derive(Clone)]
-enum LocalAction {
-    Commit(String),
-    CreateBranch(String),
-    Checkout(String),
-    CheckoutRemote(String),
-    DeleteBranch(String),
-    ForceDeleteBranch(String),
-    DeleteRemoteBranch(String),
-    StashPush(Option<String>),
-    StashPop,
-    StashDrop,
-    ResetUpstream { hard: bool },
-    SetUpstream { remote: String, branch: String },
-}
-
-impl LocalAction {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Commit(_) => "commit",
-            Self::CreateBranch(_) => "new branch",
-            Self::Checkout(_) => "checkout",
-            Self::CheckoutRemote(_) => "checkout remote",
-            Self::DeleteBranch(_) => "delete branch",
-            Self::ForceDeleteBranch(_) => "force delete branch",
-            Self::DeleteRemoteBranch(_) => "delete remote branch",
-            Self::StashPush(_) => "stash push",
-            Self::StashPop => "stash pop",
-            Self::StashDrop => "stash drop",
-            Self::ResetUpstream { hard: true } => "hard reset",
-            Self::ResetUpstream { hard: false } => "reset to upstream",
-            Self::SetUpstream { .. } => "set upstream",
-        }
-    }
-}
-
-/// Fetch the content for a `b`/`s`/`v` panel. With more than one path in
-/// `targets` and `kind == Branches`, shows only the branches common to every
-/// target (queried concurrently — a serial loop would stall the UI for the
-/// sum of the git round-trips); otherwise shows `current`'s own content.
-async fn load_panel_content(
-    runner: &GitRunner,
-    kind: PanelKind,
-    current: &Path,
-    targets: &[PathBuf],
-) -> Result<PanelState> {
-    if kind == PanelKind::Branches && targets.len() > 1 {
-        let n = targets.len();
-        let runner = runner.clone();
-        let outputs = future::try_join_all(targets.iter().map(|p| {
-            let runner = runner.clone();
-            async move { runner.branch_list(p).await }
-        }))
-        .await?;
-        let name_sets: Vec<HashSet<String>> = outputs
-            .iter()
-            .map(|o| parse_branch_names(&filter_tracked_remotes(o)))
-            .collect();
-
-        // Intersect all sets.
-        let common = if let Some(first) = name_sets.first() {
-            let mut acc = first.clone();
-            for s in &name_sets[1..] {
-                acc.retain(|name| s.contains(name));
-            }
-            acc
-        } else {
-            HashSet::new()
-        };
-
-        let mut names: Vec<&str> = common.iter().map(String::as_str).collect();
-        names.sort_unstable();
-
-        let title = format!("Branches ({n} repos)");
-        let content = names.join("\n");
-        return Ok(PanelState::new_navigable(kind, title, content));
-    }
-
-    let (title, content) = match kind {
-        PanelKind::Branches => (
-            "Branches".into(),
-            filter_tracked_remotes(&runner.branch_list(current).await?),
-        ),
-        PanelKind::Commits => ("Commits".into(), runner.commit_log(current).await?),
-        PanelKind::Status => ("Status".into(), runner.status_text(current).await?),
-    };
-    Ok(match kind {
-        PanelKind::Branches => PanelState::new_navigable(kind, title, content),
-        _ => PanelState::new_text(kind, title, content),
-    })
-}
-
-// ── Background event types ────────────────────────────────────────────────────
-
-enum BgEvent {
-    RepoLoaded(RepositorySnapshot),
-    RepoSkipped,
-    OpResult {
-        path: PathBuf,
-        action: RemoteAction,
-        result: crate::Result<String>,
-        snapshot: Option<RepositorySnapshot>,
-    },
-    RefreshComplete {
-        snapshots: Vec<(PathBuf, RepositorySnapshot)>,
-    },
-    WorktreesReady(Vec<WtDisplayRow>),
-    /// Result of a spawned local (non-remote) git operation.
-    LocalResult {
-        path: PathBuf,
-        label: &'static str,
-        result: crate::Result<String>,
-        snapshot: Option<RepositorySnapshot>,
-    },
-    /// Per-repo result of startup background fetch + FF-safety check.
-    RepoFetchDone {
-        path: PathBuf,
-        snapshot: Option<RepositorySnapshot>,
-        queue: bool,
-        fetch_error: Option<String>,
-    },
-    /// Results of a background fast-forward dry-run check triggered after a
-    /// fetch (manual or periodic) increased a repo's `behind` count.
-    PullSafetyChecked(Vec<(PathBuf, bool)>),
-    /// Result of a background worktree action (see `run_worktree_op`).
-    WorktreeOpResult {
-        /// The primary repo whose `RepoView` should receive the result —
-        /// not necessarily the worktree acted on: a linked (non-primary)
-        /// worktree has no `RepoView` of its own.
-        repo_path: PathBuf,
-        label: &'static str,
-        result: crate::Result<String>,
-    },
-    /// Content fetched for a panel (`b`/`s`/`v`), or its refresh.
-    PanelReady {
-        kind: PanelKind,
-        result: crate::Result<PanelState>,
-    },
-}
-
-// ── Per-repo operation state ──────────────────────────────────────────────────
-
-/// Where a `Queued` selection came from.
-///
-/// Distinguishing the two is what lets a mode change (`m`) clear the
-/// startup auto-selection — which was computed for the *previous* mode and
-/// must not silently carry over — without discarding a selection the user
-/// built deliberately with `Space`/`a`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueueOrigin {
-    /// Pre-selected by the startup fast-forward safety check.
-    Auto,
-    /// Selected by the user, via `Space` or `a` (queue-all).
-    User,
-}
-
-#[derive(Default)]
-enum RepoOpState {
-    #[default]
-    Idle,
-    Queued(QueueOrigin),
-    Working,
-    Success(String),
-    Fail {
-        message: String,
-        kind: FailKind,
-    },
-}
-
-/// Why an operation failed — drives per-row icon and color.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum FailKind {
-    Generic,
-    Credentials,
-    ForcePush,
-    Conflict,
-    Network,
-}
-
-/// Categorize a git error (force-push suggestion is push-specific and
-/// overlaid separately by the remote-op result handler).
-fn fail_kind(e: &crate::error::AppError) -> FailKind {
-    if e.requires_credentials() {
-        FailKind::Credentials
-    } else if e.is_merge_conflict() || e.is_rebase_conflict() {
-        FailKind::Conflict
-    } else if e.is_network_error() {
-        FailKind::Network
-    } else {
-        FailKind::Generic
-    }
-}
-
-impl RepoOpState {
-    fn icon(&self, tick: u64) -> &str {
-        match self {
-            Self::Idle => " ",
-            Self::Queued(_) => ICON_QUEUED,
-            Self::Working => SPINNER[(tick / 2) as usize % SPINNER.len()],
-            Self::Success(_) => ICON_SUCCESS,
-            Self::Fail {
-                kind: FailKind::Credentials,
-                ..
-            } => "?",
-            Self::Fail {
-                kind: FailKind::ForcePush,
-                ..
-            } => "!",
-            Self::Fail {
-                kind: FailKind::Conflict,
-                ..
-            } => ICON_CONFLICT,
-            Self::Fail { .. } => ICON_FAIL,
-        }
-    }
-
-    fn has_result(&self) -> bool {
-        matches!(self, Self::Success(_) | Self::Fail { .. })
-    }
-
-    fn row_style(
-        &self,
-        conflict: bool,
-        has_local: bool,
-        no_upstream: bool,
-        selected: bool,
-    ) -> Style {
-        if selected {
-            let bg = match self {
-                Self::Success(_) => C_SEL_SUCCESS_BG,
-                Self::Fail {
-                    kind: FailKind::Credentials,
-                    ..
-                } => C_SEL_CREDS_BG,
-                Self::Fail {
-                    kind: FailKind::Conflict,
-                    ..
-                } => C_SEL_CONFLICT_BG,
-                Self::Fail { .. } => C_SEL_FAIL_BG,
-                Self::Queued(_) => C_SEL_QUEUED_BG,
-                Self::Working => C_SEL_WORKING_BG,
-                Self::Idle if no_upstream => C_SEL_NO_UPSTREAM_BG,
-                Self::Idle if has_local => C_SEL_LOCAL_BG,
-                Self::Idle if conflict => C_SEL_CONFLICT_BG,
-                Self::Idle => C_SEL_DEFAULT_BG,
-            };
-            Style::default()
-                .fg(Color::White)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            let fg = match self {
-                Self::Success(_) => C_SUCCESS_FG,
-                Self::Fail {
-                    kind: FailKind::Credentials,
-                    ..
-                } => C_CREDS_FG,
-                Self::Fail {
-                    kind: FailKind::Conflict,
-                    ..
-                } => C_CONFLICT_FG,
-                Self::Fail {
-                    kind: FailKind::Network,
-                    ..
-                } => C_NET_FG,
-                Self::Fail { .. } => C_FAIL_FG,
-                Self::Queued(_) => C_QUEUED_FG,
-                Self::Working => C_WORKING_FG,
-                Self::Idle if no_upstream => C_NO_UPSTREAM_FG,
-                Self::Idle if has_local => C_LOCAL_FG,
-                Self::Idle if conflict => C_CONFLICT_FG,
-                Self::Idle => Color::Reset,
-            };
-            if fg == Color::Reset {
-                Style::default()
-            } else {
-                Style::default().fg(fg)
-            }
-        }
-    }
-
-    fn status_icon(&self, conflict: bool, has_local: bool, _no_upstream: bool, tick: u64) -> &str {
-        match self {
-            Self::Idle if has_local => ICON_LOCAL,
-            Self::Idle if conflict => ICON_CONFLICT,
-            Self::Idle => " ",
-            _ => self.icon(tick),
-        }
-    }
-}
-
-/// Flatten a git result into a one-line status message.
-fn result_message(result: &Result<String>, ok_fallback: &str) -> String {
-    match result {
-        Ok(m) if !m.trim().is_empty() => m.replace('\n', " | "),
-        Ok(_) => ok_fallback.to_string(),
-        Err(e) => format!("{e}"),
-    }
-}
-
-/// Success/Fail state from a git result (without credential/force-push flags).
-fn op_state_from_result(result: &Result<String>, ok_fallback: &str) -> RepoOpState {
-    let message = result_message(result, ok_fallback);
-    if result.is_ok() {
-        RepoOpState::Success(message)
-    } else {
-        let kind = result.as_ref().err().map_or(FailKind::Generic, fail_kind);
-        RepoOpState::Fail { message, kind }
-    }
-}
-
-// ── Repo view ─────────────────────────────────────────────────────────────────
-
-struct RepoView {
-    snapshot: RepositorySnapshot,
-    state: RepoOpState,
-    last_action: Option<RemoteAction>,
-    /// True while a background `git fetch` is running for this repo at startup.
-    fetching: bool,
-    /// Whether incoming commits (if any) can be pulled without conflicts, per the
-    /// startup fast-forward dry-run. Irrelevant when `branch.behind == 0`.
-    pull_safe: bool,
-    /// Error message from the startup background fetch, if it failed. Shown as
-    /// a muted marker so the repo isn't painted as a hard failure.
-    fetch_error: Option<String>,
-}
-
-impl RepoView {
-    fn new(snapshot: RepositorySnapshot) -> Self {
-        Self {
-            snapshot,
-            state: RepoOpState::default(),
-            last_action: None,
-            fetching: false,
-            pull_safe: true,
-            fetch_error: None,
-        }
-    }
-
-    fn is_queued(&self) -> bool {
-        matches!(self.state, RepoOpState::Queued(_))
-    }
-
-    fn toggle_queue(&mut self) {
-        self.state = match self.state {
-            RepoOpState::Idle | RepoOpState::Success(_) | RepoOpState::Fail { .. } => {
-                RepoOpState::Queued(QueueOrigin::User)
-            }
-            RepoOpState::Queued(_) => RepoOpState::Idle,
-            RepoOpState::Working => return,
-        };
-    }
-
-    fn branch_display(&self) -> String {
-        let b = &self.snapshot.branch;
-        let mut s = b.name.clone();
-        if b.ahead > 0 || b.behind > 0 {
-            s.push(' ');
-            if b.ahead > 0 {
-                let _ = write!(s, "{}{}", ICON_AHEAD, b.ahead);
-            }
-            if b.behind > 0 {
-                if b.ahead > 0 {
-                    s.push(' ');
-                }
-                let _ = write!(s, "{}{}", ICON_BEHIND, b.behind);
-            }
-        }
-        s
-    }
-}
-
-// ── Panel ─────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum PanelKind {
-    Branches,
-    Commits,
-    Status,
-}
-
-struct PanelState {
-    kind: PanelKind,
-    title: String,
-    lines: Vec<String>,
-    cursor: usize,
-    scroll: usize,
-}
-
-impl PanelState {
-    fn new_navigable(kind: PanelKind, title: String, content: String) -> Self {
-        let lines = content.lines().map(ToString::to_string).collect();
-        Self {
-            kind,
-            title,
-            lines,
-            cursor: 0,
-            scroll: 0,
-        }
-    }
-
-    fn new_text(kind: PanelKind, title: String, content: String) -> Self {
-        let lines = content.lines().map(ToString::to_string).collect();
-        Self {
-            kind,
-            title,
-            lines,
-            cursor: usize::MAX,
-            scroll: 0,
-        }
-    }
-
-    fn is_navigable(&self) -> bool {
-        self.cursor != usize::MAX
-    }
-
-    fn selected_text(&self) -> Option<&str> {
-        if self.is_navigable() {
-            self.lines.get(self.cursor).map(|s| s.trim())
-        } else {
-            None
-        }
-    }
-
-    fn move_cursor(&mut self, delta: isize, viewport: usize) {
-        if !self.is_navigable() || self.lines.is_empty() {
-            return;
-        }
-        let max = self.lines.len().saturating_sub(1);
-        self.cursor = (self.cursor as isize + delta).clamp(0, max as isize) as usize;
-        self.ensure_cursor_visible(viewport);
-    }
-
-    fn cursor_to(&mut self, idx: usize, viewport: usize) {
-        if !self.is_navigable() || self.lines.is_empty() {
-            return;
-        }
-        self.cursor = idx.min(self.lines.len() - 1);
-        self.ensure_cursor_visible(viewport);
-    }
-
-    fn ensure_cursor_visible(&mut self, viewport: usize) {
-        if viewport == 0 {
-            return;
-        }
-        if self.cursor < self.scroll {
-            self.scroll = self.cursor;
-        } else if self.cursor >= self.scroll + viewport {
-            self.scroll = self.cursor.saturating_sub(viewport.saturating_sub(1));
-        }
-    }
-
-    fn scroll_text(&mut self, delta: isize, viewport: usize) {
-        let max = self.lines.len().saturating_sub(viewport);
-        self.scroll = (self.scroll as isize + delta).clamp(0, max as isize) as usize;
-    }
-}
-
-// ── Prompt ────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq)]
-enum PromptKind {
-    Commit,
-    Branch,
-    Stash,
-    WorktreeBranch,
-    CheckoutBranch,
-    DeleteBranch,
-    ForceDeleteBranch,
-    CheckoutRemoteBranch,
-    DeleteRemoteBranch,
-    SetUpstream,
-}
-
-impl PromptKind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Commit => "Summary",
-            Self::Branch => "New branch name",
-            Self::Stash => "Stash message (optional)",
-            Self::WorktreeBranch => "New worktree branch",
-            Self::CheckoutBranch => "Checkout branch",
-            Self::DeleteBranch => "Delete branch (safe)",
-            Self::ForceDeleteBranch => "Force delete branch",
-            Self::DeleteRemoteBranch => "Delete remote branch",
-            Self::CheckoutRemoteBranch => "Checkout remote branch",
-            Self::SetUpstream => "Upstream (remote or remote/branch)",
-        }
-    }
-
-    fn title(self) -> &'static str {
-        match self {
-            Self::Commit => "Commit",
-            Self::Branch | Self::WorktreeBranch => "New Branch",
-            Self::Stash => "Stash",
-            Self::CheckoutBranch | Self::CheckoutRemoteBranch => "Checkout",
-            Self::DeleteBranch => "Delete Branch",
-            Self::ForceDeleteBranch => "Force Delete Branch",
-            Self::DeleteRemoteBranch => "Delete Remote Branch",
-            Self::SetUpstream => "Set Upstream",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum CommitField {
-    Subject,
-    Description,
-}
-
-struct PromptState {
-    kind: PromptKind,
-    input: String,
-    /// Byte offset of the edit cursor within `input` (always on a char boundary).
-    cursor: usize,
-    /// Validation error shown under the input; cleared on the next edit.
-    error: Option<&'static str>,
-    /// Commit description (body). Only used when kind == Commit. Append-only —
-    /// cursor editing applies to the single-line `input` field only.
-    description: String,
-    /// Which field is active in the commit prompt.
-    commit_field: CommitField,
-}
-
-// ── Auth / force prompts ──────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq)]
-enum CredentialField {
-    Username,
-    Password,
-}
-
-struct AuthPromptState {
-    repo_path: PathBuf,
-    repo_name: Option<String>,
-    action: RemoteAction,
-    username: String,
-    password: String,
-    input: String,
-    field: CredentialField,
-}
-
-/// What a confirm dialog executes when the user accepts it.
-enum ConfirmAction {
-    ForcePush {
-        path: PathBuf,
-    },
-    StashDrop {
-        paths: Vec<PathBuf>,
-    },
-    DeleteBranch {
-        name: String,
-        paths: Vec<PathBuf>,
-    },
-    ForceDeleteBranch {
-        name: String,
-        paths: Vec<PathBuf>,
-    },
-    DeleteRemoteBranch {
-        name: String,
-        paths: Vec<PathBuf>,
-    },
-    /// y/Enter = mixed reset (keeps working tree); H = hard reset.
-    ResetToUpstream {
-        paths: Vec<PathBuf>,
-    },
-    /// A remote mode (`Enter`, `p`, `P`, `f`) run over more than one repo —
-    /// gated behind a confirmation so a batch scope is never applied to a
-    /// remote outward-facing action without the user seeing the count first.
-    RunMode {
-        mode: Mode,
-        paths: Vec<PathBuf>,
-    },
-}
-
-struct ConfirmPromptState {
-    title: &'static str,
-    /// Bold first line: repo name, or "'branch' in N repos".
-    subject: String,
-    /// Red warning line describing the irreversible consequence.
-    warning: String,
-    action: ConfirmAction,
-}
-
-// ── Sort ──────────────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy)]
-enum SortMode {
-    Name,
-    Modified,
-}
-
-/// Why `a` left one or more repositories out of the batch selection.
-///
-/// The fields deliberately describe user-visible eligibility rather than
-/// implementation state, so the status bar can explain a partial selection.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct SelectionOutcome {
-    selected: usize,
-    no_upstream: usize,
-    no_updates: usize,
-    /// Skipped due to an active, unresolved merge/rebase conflict. A merely
-    /// *dirty* tree is not skipped for this reason — see `unsafe_pull`.
-    conflicted: usize,
-    /// Skipped because `git pull --ff-only` would fail: either the branches
-    /// diverged, or (on a dirty tree) an incoming path collides with a local
-    /// change. Pull-mode only; Merge/Rebase have no such restriction.
-    unsafe_pull: usize,
-}
-
-impl SelectionOutcome {
-    fn notice(&self) -> String {
-        let mut skipped = Vec::new();
-        if self.no_upstream > 0 {
-            skipped.push(format!("{} no upstream", self.no_upstream));
-        }
-        if self.no_updates > 0 {
-            skipped.push(format!("{} no updates", self.no_updates));
-        }
-        if self.conflicted > 0 {
-            skipped.push(format!("{} conflicted", self.conflicted));
-        }
-        if self.unsafe_pull > 0 {
-            skipped.push(format!("{} not FF-safe", self.unsafe_pull));
-        }
-        if skipped.is_empty() {
-            format!("Selected {}", self.selected)
-        } else {
-            format!("Selected {}; skipped {}", self.selected, skipped.join(", "))
-        }
-    }
-}
-
-/// Run a remote action, optionally wrapped in an auto-stash (the tracked
-/// changes of a dirty tree are stashed first and restored afterwards).
-///
-/// Uses `create_auto_stash`/`restore_auto_stash` rather than raw
-/// `stash push`/`stash pop`: a no-op stash (nothing to save) produces no
-/// guard, so a clean tree can never pop an unrelated, pre-existing stash
-/// entry — and a changed stash stack at restore time (the user stashed
-/// something else while the op was running) is reported instead of silently
-/// popping the wrong entry.
-async fn run_remote_with_autostash(
-    runner: &GitRunner,
-    path: &Path,
-    action: RemoteAction,
-    creds: Option<&Credentials>,
-    stash: bool,
-) -> Result<String> {
-    let guard = if stash {
-        runner.create_auto_stash(path).await?
-    } else {
-        None
-    };
-    let Some(guard) = guard else {
-        // Either auto-stash was off, or the tree turned out to have nothing
-        // to stash (stale `dirty` snapshot) — run the action directly.
-        return match creds {
-            Some(c) => {
-                runner
-                    .run_remote_action_with_credentials(path, action, c)
-                    .await
-            }
-            None => runner.run_remote_action(path, action).await,
-        };
-    };
-    let result = match creds {
-        Some(c) => {
-            runner
-                .run_remote_action_with_credentials(path, action, c)
-                .await
-        }
-        None => runner.run_remote_action(path, action).await,
-    };
-    match result {
-        Ok(msg) => match runner.restore_auto_stash(path, guard).await {
-            Ok(_) => Ok(format!("{msg}\nauto-stash restored")),
-            Err(e) => Ok(format!("{msg}\nauto-stash kept ({e}) — resolve manually")),
-        },
-        Err(e) => {
-            // Restore the user's tree; if this fails the "gitbatch auto-stash"
-            // entry stays visible in the stash badge, and the failure is
-            // folded into the returned error so it isn't silently dropped.
-            match runner.restore_auto_stash(path, guard).await {
-                Ok(_) => Err(e),
-                Err(restore_err) => Err(crate::error::AppError::Config(format!(
-                    "{e}\n(auto-stash also kept: {restore_err})"
-                ))),
-            }
-        }
-    }
-}
+mod state;
+mod tasks;
+mod text;
+mod theme;
+mod worktree;
+
+use bindings::Nav;
+use draw::{display_action, draw};
+use state::{
+    AuthPromptState, BgEvent, ConfirmAction, ConfirmPromptState, FailKind, ListView, PanelKind,
+    PanelState, PromptState, QueueOrigin, RangeSelect, RepoOpState, RepoView, SelectionOutcome,
+    SortMode, fail_kind, op_state_from_result, result_message,
+};
+use tasks::guarded;
+// The palette is ~80 constants; naming each import would just be noise.
+#[allow(clippy::wildcard_imports)]
+use theme::*;
+use worktree::WtDisplayRow;
 
 /// Whether `repo` has an upstream and a commit count relevant to `mode`
 /// (ahead for Push, behind for every pull-like mode). Used both to decide
@@ -843,22 +63,12 @@ fn mode_has_relevant_commits(repo: &RepoView, mode: Mode) -> bool {
     }
 }
 
-/// Whether `mode` updates the remote (pushes refs there), as opposed to only
-/// reading from it and writing locally. Fetch/Pull/Merge/Rebase all fetch
-/// objects from the remote but only ever move local refs/the working tree —
-/// a bad result is a local, cheaply-reverted mistake. Push is the only mode
-/// that changes what's on the remote itself, which is what the multi-repo
-/// confirmation in `App::run_action_on_targets` gates on.
-const fn mode_writes_to_remote(mode: Mode) -> bool {
-    matches!(mode, Mode::Push)
-}
-
 // ── App ───────────────────────────────────────────────────────────────────────
 
 struct App {
     repos: Vec<RepoView>,
-    cursor: usize,
-    table_offset: usize,
+    /// Cursor and scroll position of the repo table.
+    repo_list: ListView,
     loading: bool,
     load_done: usize,
     load_total: usize,
@@ -879,9 +89,16 @@ struct App {
     prompt: Option<PromptState>,
     worktree_mode: bool,
     wt_rows: Vec<WtDisplayRow>,
-    wt_cursor: usize,
-    wt_offset: usize,
+    /// Cursor and scroll position of the worktree table.
+    wt_list: ListView,
     msg_scroll: usize,
+    /// The `/` filter text (empty: no filter). Matches repo names,
+    /// case-insensitively; see `set_filter`.
+    filter: String,
+    /// True while the user is typing the filter (the bottom bar is its input).
+    filter_editing: bool,
+    /// Shift+↑/↓ selection in progress, if any.
+    range: Option<RangeSelect>,
     auth_prompt: Option<AuthPromptState>,
     auth_prompt_queue: VecDeque<AuthPromptState>,
     confirm_prompt: Option<ConfirmPromptState>,
@@ -891,9 +108,20 @@ struct App {
     event_tx: mpsc::UnboundedSender<BgEvent>,
     event_rx: mpsc::UnboundedReceiver<BgEvent>,
     last_refresh: Instant,
+    /// Re-read every repo's status this often; `None` = only on demand (`R`).
+    refresh_every: Option<Duration>,
+    last_fetch: Instant,
+    /// Fetch every repo's remotes again this often; `None` = only at startup.
+    fetch_every: Option<Duration>,
     needs_full_redraw: bool,
+    /// Fetch every repo's remotes once loading finishes (`--no-fetch` and
+    /// the `fetch_on_start` setting turn this off).
+    fetch_on_start: bool,
     /// Brief non-blocking feedback for selection and mode changes.
     notice: Option<(String, u64)>,
+    /// Configuration warnings (e.g. a missing scan directory) to show once
+    /// loading has finished — the loading screen would hide them earlier.
+    startup_notice: Option<String>,
     /// Cached repo-table column widths, keyed by the area width and
     /// repo/worktree mode they were computed for. `None` forces a recompute.
     /// Set to `None` whenever repo or worktree data changes.
@@ -916,8 +144,7 @@ impl App {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
             repos: Vec::with_capacity(load_total),
-            cursor: 0,
-            table_offset: 0,
+            repo_list: ListView::default(),
             loading: true,
             load_done: 0,
             load_total,
@@ -932,9 +159,11 @@ impl App {
             prompt: None,
             worktree_mode: false,
             wt_rows: Vec::new(),
-            wt_cursor: 0,
-            wt_offset: 0,
+            wt_list: ListView::default(),
             msg_scroll: 0,
+            filter: String::new(),
+            filter_editing: false,
+            range: None,
             auth_prompt: None,
             auth_prompt_queue: VecDeque::new(),
             confirm_prompt: None,
@@ -944,8 +173,13 @@ impl App {
             event_tx: tx,
             event_rx: rx,
             last_refresh: Instant::now(),
+            refresh_every: Some(Duration::from_secs(crate::config::DEFAULT_REFRESH_SECS)),
+            last_fetch: Instant::now(),
+            fetch_every: None,
             needs_full_redraw: false,
+            fetch_on_start: true,
             notice: None,
+            startup_notice: None,
             col_widths: None,
         }
     }
@@ -963,10 +197,14 @@ impl App {
                 .map(|path| {
                     let runner = runner.clone();
                     async move {
-                        match runner.status_snapshot(&path).await {
-                            Ok(snap) => BgEvent::RepoLoaded(snap),
-                            Err(_) => BgEvent::RepoSkipped,
-                        }
+                        // A panic must still count as one loaded-or-skipped
+                        // repo, or the loading screen never finishes.
+                        let loaded = guarded(
+                            async move { runner.status_snapshot(&path).await.ok() },
+                            |_| None,
+                        )
+                        .await;
+                        loaded.map_or(BgEvent::RepoSkipped, BgEvent::RepoLoaded)
                     }
                 })
                 .buffer_unordered(cap);
@@ -984,38 +222,157 @@ impl App {
         }
     }
 
+    /// Nothing is loading, running or waiting for an answer, so background
+    /// work may start without fighting the user's own operations.
+    fn is_idle(&self) -> bool {
+        !self.loading
+            && !self.any_working()
+            && self.auth_prompt.is_none()
+            && self.confirm_prompt.is_none()
+    }
+
+    fn refresh_due(&self) -> bool {
+        self.refresh_every
+            .is_some_and(|every| self.last_refresh.elapsed() >= every)
+    }
+
+    fn fetch_due(&self) -> bool {
+        self.fetch_every
+            .is_some_and(|every| self.last_fetch.elapsed() >= every)
+    }
+
     fn post_load(&mut self) {
         self.loading = false;
         self.sort();
         self.auto_select();
         self.last_refresh = Instant::now();
-        self.spawn_background_fetch();
+        if self.fetch_on_start {
+            self.spawn_background_fetch();
+        }
+        if let Some(notice) = self.startup_notice.take() {
+            self.set_notice(notice);
+        }
     }
 
     fn auto_select(&mut self) {
         // Prefer repos that need attention: incoming commits first, then dirty
         for (i, repo) in self.repos.iter().enumerate() {
             if repo.snapshot.branch.behind > 0 {
-                self.cursor = i;
+                self.repo_list.cursor = i;
                 return;
             }
         }
         for (i, repo) in self.repos.iter().enumerate() {
             if repo.snapshot.dirty {
-                self.cursor = i;
+                self.repo_list.cursor = i;
                 return;
             }
         }
-        self.cursor = 0;
+        self.repo_list.cursor = 0;
     }
 
+    /// The repo under the cursor, if the filter lets it through.
     fn current(&self) -> Option<&RepoView> {
-        self.repos.get(self.cursor)
+        self.repos
+            .get(self.repo_list.cursor)
+            .filter(|repo| !repo.hidden)
+    }
+
+    /// How many repos the filter lets through. They are exactly the first
+    /// `visible_len()` entries of `repos`: `sort` keeps hidden ones last.
+    fn visible_len(&self) -> usize {
+        self.repos.partition_point(|repo| !repo.hidden)
+    }
+
+    /// Replace the `/` filter and re-partition the list. Matching is a
+    /// case-insensitive substring test on the repo name.
+    fn set_filter(&mut self, filter: String) {
+        let needle = filter.to_lowercase();
+        let followed = self
+            .repos
+            .get(self.repo_list.cursor)
+            .map(|r| r.snapshot.path.clone());
+        for repo in &mut self.repos {
+            repo.hidden =
+                !needle.is_empty() && !repo.snapshot.name.to_lowercase().contains(&needle);
+        }
+        self.filter = filter;
+        self.range = None;
+        self.msg_scroll = 0;
+        self.repo_list.offset = 0;
+        self.sort_keeping(followed);
+        // If the repo the cursor was on got filtered out, start at the first
+        // match, as any fuzzy finder does.
+        if self.repo_list.cursor >= self.visible_len() {
+            self.repo_list.cursor = 0;
+        }
+        self.col_widths = None;
+    }
+
+    /// Selected repos that the current filter hides (and that batch actions
+    /// therefore ignore).
+    fn hidden_selected_count(&self) -> usize {
+        self.repos
+            .iter()
+            .filter(|r| r.hidden && r.is_queued())
+            .count()
+    }
+
+    /// Shift+↑/↓: move the cursor and select every row between where the
+    /// range started and the cursor. Moving back over rows deselects them
+    /// again, except those that were selected before the range began.
+    fn extend_range(&mut self, delta: isize) {
+        if self.range.is_none() {
+            let Some(anchor) = self.current_path() else {
+                return;
+            };
+            let already_selected = self
+                .repos
+                .iter()
+                .filter(|r| r.is_queued())
+                .map(|r| r.snapshot.path.clone())
+                .collect();
+            self.range = Some(RangeSelect {
+                anchor,
+                already_selected,
+            });
+        }
+        self.move_cursor(delta);
+        let Some(range) = self.range.take() else {
+            return;
+        };
+        let visible = self.visible_len();
+        if let Some(anchor) = self.repos[..visible]
+            .iter()
+            .position(|r| r.snapshot.path == range.anchor)
+        {
+            let (low, high) = (
+                anchor.min(self.repo_list.cursor),
+                anchor.max(self.repo_list.cursor),
+            );
+            for (i, repo) in self.repos[..visible].iter_mut().enumerate() {
+                let wanted = (low..=high).contains(&i)
+                    || range.already_selected.contains(&repo.snapshot.path);
+                match (&repo.state, wanted) {
+                    (
+                        RepoOpState::Idle | RepoOpState::Success(_) | RepoOpState::Fail { .. },
+                        true,
+                    ) => repo.state = RepoOpState::Queued(QueueOrigin::User),
+                    (RepoOpState::Queued(QueueOrigin::User), false) => {
+                        repo.state = RepoOpState::Idle;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.range = Some(range);
     }
 
     fn current_path(&self) -> Option<PathBuf> {
         if self.worktree_mode {
-            self.wt_rows.get(self.wt_cursor).map(|r| r.path.clone())
+            self.wt_rows
+                .get(self.wt_list.cursor)
+                .map(|r| r.path.clone())
         } else {
             self.current().map(|r| r.snapshot.path.clone())
         }
@@ -1033,11 +390,19 @@ impl App {
     fn current_repo_path(&self) -> Option<PathBuf> {
         if self.worktree_mode {
             self.wt_rows
-                .get(self.wt_cursor)
+                .get(self.wt_list.cursor)
                 .map(|r| r.repo_path.clone())
         } else {
             self.current().map(|r| r.snapshot.path.clone())
         }
+    }
+
+    /// A copy of the snapshot currently held for `path`, if it's listed.
+    fn snapshot_of(&self, path: &Path) -> Option<RepositorySnapshot> {
+        self.repos
+            .iter()
+            .find(|r| r.snapshot.path == path)
+            .map(|r| r.snapshot.clone())
     }
 
     fn repo_name_for_path(&self, path: &Path) -> Option<String> {
@@ -1047,20 +412,31 @@ impl App {
             .map(|r| r.snapshot.name.clone())
     }
 
+    /// Apply a navigation key to the repo (or worktree) list.
+    fn navigate(&mut self, nav: Nav) {
+        let len = if self.worktree_mode {
+            self.wt_rows.len()
+        } else {
+            self.visible_len()
+        } as isize;
+        // Jumps are just moves far enough to hit the clamp.
+        self.move_cursor(match nav {
+            Nav::Up => -1,
+            Nav::Down => 1,
+            Nav::PageUp => -PAGE_JUMP,
+            Nav::PageDown => PAGE_JUMP,
+            Nav::Top => -len,
+            Nav::Bottom => len,
+        });
+    }
+
     fn move_cursor(&mut self, delta: isize) {
         self.msg_scroll = 0;
         if self.worktree_mode {
-            if self.wt_rows.is_empty() {
-                return;
-            }
-            let max = self.wt_rows.len() as isize - 1;
-            self.wt_cursor = (self.wt_cursor as isize + delta).clamp(0, max) as usize;
+            self.wt_list.move_by(delta, self.wt_rows.len());
         } else {
-            if self.repos.is_empty() {
-                return;
-            }
-            let max = self.repos.len() as isize - 1;
-            self.cursor = (self.cursor as isize + delta).clamp(0, max) as usize;
+            let visible = self.visible_len();
+            self.repo_list.move_by(delta, visible);
         }
     }
 
@@ -1161,7 +537,9 @@ impl App {
     fn queue_all(&mut self) -> SelectionOutcome {
         let mode = self.mode;
         let mut outcome = SelectionOutcome::default();
-        for repo in &mut self.repos {
+        let visible = self.visible_len();
+        // Repos hidden by the filter are never selected: `a` means "all I can see".
+        for repo in &mut self.repos[..visible] {
             let b = &repo.snapshot.branch;
             // No upstream or detached HEAD: remote ops are impossible.
             if b.no_upstream || b.detached {
@@ -1223,7 +601,9 @@ impl App {
         // `keep` — O(n²) when most repos are selected.
         let mut selected = Vec::new();
         let mut any_queued = false;
-        for repo in &self.repos {
+        // Repos hidden by the filter never count as selected targets: what
+        // is acted on is exactly what the user can see.
+        for repo in &self.repos[..self.visible_len()] {
             if repo.is_queued() {
                 any_queued = true;
                 if keep(repo) {
@@ -1270,27 +650,31 @@ impl App {
     }
 
     fn sort(&mut self) {
-        let selected_path = self.current_path();
-        match self.sort_mode {
-            SortMode::Name => {
-                self.repos
-                    .sort_by(|a, b| a.snapshot.name.cmp(&b.snapshot.name));
-            }
-            SortMode::Modified => {
-                self.repos.sort_by(|a, b| {
-                    match (a.snapshot.last_modified, b.snapshot.last_modified) {
-                        (Some(l), Some(r)) => r.cmp(&l),
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => a.snapshot.name.cmp(&b.snapshot.name),
-                    }
-                });
-            }
-        }
-        if let Some(path) = selected_path
+        let followed = self
+            .repos
+            .get(self.repo_list.cursor)
+            .map(|r| r.snapshot.path.clone());
+        self.sort_keeping(followed);
+    }
+
+    /// Order the repos (visible ones first, then by the sort mode) and move
+    /// the cursor to `followed`'s new position.
+    fn sort_keeping(&mut self, followed: Option<PathBuf>) {
+        let by_mode = |a: &RepoView, b: &RepoView| match self.sort_mode {
+            SortMode::Name => a.snapshot.name.cmp(&b.snapshot.name),
+            SortMode::Modified => match (a.snapshot.last_modified, b.snapshot.last_modified) {
+                (Some(l), Some(r)) => r.cmp(&l),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => a.snapshot.name.cmp(&b.snapshot.name),
+            },
+        };
+        self.repos
+            .sort_by(|a, b| a.hidden.cmp(&b.hidden).then_with(|| by_mode(a, b)));
+        if let Some(path) = followed
             && let Some(idx) = self.repos.iter().position(|r| r.snapshot.path == path)
         {
-            self.cursor = idx;
+            self.repo_list.cursor = idx;
         }
     }
 
@@ -1300,285 +684,6 @@ impl App {
             SortMode::Modified => SortMode::Name,
         };
         self.sort();
-    }
-
-    // ── Background task management ────────────────────────────────────────────
-
-    fn spawn_op(&mut self, path: PathBuf, action: RemoteAction) {
-        self.spawn_op_inner(path, action, None);
-    }
-
-    fn spawn_op_with_credentials(
-        &mut self,
-        path: PathBuf,
-        action: RemoteAction,
-        creds: Credentials,
-    ) {
-        self.spawn_op_inner(path, action, Some(creds));
-    }
-
-    fn spawn_op_inner(&mut self, path: PathBuf, action: RemoteAction, creds: Option<Credentials>) {
-        // Auto-stash only wraps ops that refuse to run on a dirty tree.
-        let stash = self.auto_stash
-            && matches!(
-                action,
-                RemoteAction::PullFfOnly | RemoteAction::Rebase | RemoteAction::Merge
-            )
-            && self
-                .repos
-                .iter()
-                .find(|r| r.snapshot.path == path)
-                .is_some_and(|r| r.snapshot.dirty);
-        if let Some(repo) = self.repo_mut(&path) {
-            repo.state = RepoOpState::Working;
-            repo.last_action = Some(action.clone());
-        }
-        let tx = self.event_tx.clone();
-        let runner = self.runner.clone();
-        let action_copy = action.clone();
-        tokio::spawn(async move {
-            let result =
-                run_remote_with_autostash(&runner, &path, action, creds.as_ref(), stash).await;
-            let snapshot = runner.status_snapshot(&path).await.ok();
-            let _ = tx.send(BgEvent::OpResult {
-                path,
-                action: action_copy,
-                result,
-                snapshot,
-            });
-        });
-    }
-
-    /// Runs `fast_forward_safe` for repos whose `behind` count just increased.
-    /// `candidates` is `(path, upstream, is_clean)`.
-    fn spawn_pull_safety_check(&self, candidates: Vec<(PathBuf, String, bool)>) {
-        if candidates.is_empty() {
-            return;
-        }
-        let tx = self.event_tx.clone();
-        let runner = self.runner.clone();
-        tokio::spawn(async move {
-            let cap = worker_limit();
-            let results: Vec<(PathBuf, bool)> = stream::iter(candidates)
-                .map(|(path, upstream, clean)| {
-                    let runner = runner.clone();
-                    async move {
-                        let safe = runner.fast_forward_safe(&path, &upstream, clean).await;
-                        (path, safe)
-                    }
-                })
-                .buffer_unordered(cap)
-                .collect()
-                .await;
-            let _ = tx.send(BgEvent::PullSafetyChecked(results));
-        });
-    }
-
-    /// Spawn a local (non-remote) git operation in the background.
-    fn spawn_local_op(&mut self, path: PathBuf, action: LocalAction) {
-        let label = action.label();
-        if let Some(repo) = self.repo_mut(&path) {
-            repo.state = RepoOpState::Working;
-        }
-        let tx = self.event_tx.clone();
-        let runner = self.runner.clone();
-        tokio::spawn(async move {
-            let result = match action {
-                LocalAction::Commit(ref msg) => runner.commit_all(&path, msg).await,
-                LocalAction::CreateBranch(ref name) => runner.create_branch(&path, name).await,
-                LocalAction::Checkout(ref name) => runner.checkout_reference(&path, name).await,
-                LocalAction::CheckoutRemote(ref name) => {
-                    runner.checkout_remote_branch(&path, name).await
-                }
-                LocalAction::DeleteBranch(ref name) => {
-                    runner.delete_local_branch(&path, name).await
-                }
-                LocalAction::ForceDeleteBranch(ref name) => {
-                    runner.force_delete_local_branch(&path, name).await
-                }
-                LocalAction::DeleteRemoteBranch(ref name) => {
-                    runner.delete_remote_branch(&path, name).await
-                }
-                LocalAction::StashPush(ref msg) => runner.stash_push(&path, msg.as_deref()).await,
-                LocalAction::StashPop => runner.stash_pop(&path).await,
-                LocalAction::StashDrop => runner.stash_drop(&path).await,
-                LocalAction::ResetUpstream { hard: true } => {
-                    runner.hard_reset_to_upstream(&path).await
-                }
-                LocalAction::ResetUpstream { hard: false } => runner.reset_to_upstream(&path).await,
-                LocalAction::SetUpstream {
-                    ref remote,
-                    ref branch,
-                } => runner.set_upstream(&path, remote, branch).await,
-            };
-            let snapshot = runner.status_snapshot(&path).await.ok();
-            let _ = tx.send(BgEvent::LocalResult {
-                path,
-                label,
-                result,
-                snapshot,
-            });
-        });
-    }
-
-    fn spawn_background_fetch(&mut self) {
-        let candidates: Vec<PathBuf> = self
-            .repos
-            .iter()
-            // Include repos whose upstream is configured but gone (e.g. the
-            // remote branch was renamed): fetching is how they recover.
-            .filter(|r| !r.snapshot.branch.no_upstream || r.snapshot.branch.upstream.is_some())
-            .map(|r| r.snapshot.path.clone())
-            .collect();
-
-        if candidates.is_empty() {
-            return;
-        }
-
-        for repo in self.repos.iter_mut() {
-            if candidates.contains(&repo.snapshot.path) {
-                repo.fetching = true;
-            }
-        }
-
-        let tx = self.event_tx.clone();
-        let runner = self.runner.clone();
-        tokio::spawn(async move {
-            stream::iter(candidates)
-                .for_each_concurrent(Some(worker_limit()), |path| {
-                    let runner = runner.clone();
-                    let tx = tx.clone();
-                    async move {
-                        let fetch_error = runner
-                            .run(&path, ["fetch", "--prune"])
-                            .await
-                            .err()
-                            .map(|e| e.to_string().replace('\n', " | "));
-                        let Ok(snapshot) = runner.status_snapshot(&path).await else {
-                            let _ = tx.send(BgEvent::RepoFetchDone {
-                                path,
-                                snapshot: None,
-                                queue: false,
-                                fetch_error,
-                            });
-                            return;
-                        };
-                        let b = &snapshot.branch;
-                        let queue = match &b.upstream {
-                            Some(up)
-                                if b.behind > 0 && !b.no_upstream && !snapshot.has_conflicts =>
-                            {
-                                runner.fast_forward_safe(&path, up, !snapshot.dirty).await
-                            }
-                            _ => false,
-                        };
-                        let _ = tx.send(BgEvent::RepoFetchDone {
-                            path,
-                            snapshot: Some(snapshot),
-                            queue,
-                            fetch_error,
-                        });
-                    }
-                })
-                .await;
-        });
-    }
-
-    fn spawn_refresh(&mut self) {
-        let paths: Vec<PathBuf> = self.repos.iter().map(|r| r.snapshot.path.clone()).collect();
-        let tx = self.event_tx.clone();
-        let runner = self.runner.clone();
-        let cap = worker_limit();
-        self.last_refresh = Instant::now();
-        tokio::spawn(async move {
-            let snapshots: Vec<(PathBuf, RepositorySnapshot)> = stream::iter(paths)
-                .map(|path| {
-                    let runner = runner.clone();
-                    async move {
-                        runner
-                            .status_snapshot(&path)
-                            .await
-                            .ok()
-                            .map(|snap| (path, snap))
-                    }
-                })
-                .buffer_unordered(cap)
-                .filter_map(future::ready)
-                .collect()
-                .await;
-            let _ = tx.send(BgEvent::RefreshComplete { snapshots });
-        });
-    }
-
-    fn spawn_load_worktrees(&self) {
-        // `order` preserves the repo table's current sort in the worktree
-        // view (buffer_unordered below completes out of order); `repo_path`
-        // is the stable identity each row is paired back to a repo with.
-        let repos: Vec<_> = self
-            .repos
-            .iter()
-            .enumerate()
-            .map(|(order, r)| (order, r.snapshot.path.clone(), r.snapshot.name.clone()))
-            .collect();
-        let tx = self.event_tx.clone();
-        let runner = self.runner.clone();
-        let cap = worker_limit();
-        tokio::spawn(async move {
-            let mut results: Vec<(usize, PathBuf, String, String)> = stream::iter(repos)
-                .map(|(order, repo_path, repo_name)| {
-                    let runner = runner.clone();
-                    async move {
-                        runner
-                            .worktree_list(&repo_path)
-                            .await
-                            .ok()
-                            .map(|listing| (order, repo_path, repo_name, listing))
-                    }
-                })
-                .buffer_unordered(cap)
-                .filter_map(future::ready)
-                .collect()
-                .await;
-            results.sort_by_key(|(order, ..)| *order);
-
-            let mut wt_rows = Vec::new();
-            for (_, repo_path, repo_name, listing) in results {
-                let worktrees = parse_worktree_listing(&listing);
-                if worktrees.len() <= 1 {
-                    let path = worktrees
-                        .into_iter()
-                        .next()
-                        .map(|e| e.path)
-                        .unwrap_or_default();
-                    wt_rows.push(WtDisplayRow {
-                        path,
-                        display_name: repo_name.clone(),
-                        wt_label: repo_name.clone(),
-                        repo_path: repo_path.clone(),
-                    });
-                } else {
-                    for wt in worktrees {
-                        let wt_label = if wt.is_primary {
-                            "[main]".to_string()
-                        } else {
-                            let base = wt
-                                .path
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default();
-                            format!("[{base}]")
-                        };
-                        wt_rows.push(WtDisplayRow {
-                            path: wt.path,
-                            display_name: repo_name.clone(),
-                            wt_label,
-                            repo_path: repo_path.clone(),
-                        });
-                    }
-                }
-            }
-            let _ = tx.send(BgEvent::WorktreesReady(wt_rows));
-        });
     }
 
     /// Returns whether any event was actually applied — the event-loop redraw
@@ -1628,7 +733,7 @@ impl App {
                 let requires_creds = result
                     .as_ref()
                     .err()
-                    .is_some_and(|e| e.requires_credentials());
+                    .is_some_and(AppError::requires_credentials);
                 let suggest_force = result
                     .as_ref()
                     .err()
@@ -1655,7 +760,7 @@ impl App {
                     };
                     if let Some(snap) = snapshot {
                         let old_behind = repo.snapshot.branch.behind;
-                        repo.snapshot = snap;
+                        repo.apply_op_snapshot(snap);
                         // After a successful fetch, recheck FF safety if new commits arrived.
                         let b = &repo.snapshot.branch;
                         if result.is_ok()
@@ -1693,14 +798,19 @@ impl App {
                     repo.fetching = false;
                     repo.state = op_state_from_result(&result, &format!("{label} done"));
                     if let Some(snap) = snapshot {
-                        repo.snapshot = snap;
+                        repo.apply_op_snapshot(snap);
                     }
                 }
             }
             BgEvent::RefreshComplete { snapshots } => {
                 let mut recheck: Vec<(PathBuf, String, bool)> = Vec::new();
-                for (path, snap) in snapshots {
+                for (path, version, snap) in snapshots {
                     if let Some(repo) = self.repo_mut(&path) {
+                        // An operation finished since this refresh began: its
+                        // result is newer than what the refresh read.
+                        if repo.version != version {
+                            continue;
+                        }
                         // A refresh recalculated this repo's state; a stale
                         // fetch flag must not keep the spinner alive.
                         repo.fetching = false;
@@ -1718,10 +828,29 @@ impl App {
                 }
                 self.sort();
                 self.spawn_pull_safety_check(recheck);
+                // The worktree table shows each checkout's own status, which
+                // a refresh of the repos doesn't touch.
+                if self.worktree_mode {
+                    self.spawn_load_worktrees();
+                }
             }
             BgEvent::WorktreesReady(rows) => {
+                // Rows are in table order, which a refresh can change: follow
+                // the selected worktree by path, not by position.
+                let followed = self
+                    .wt_rows
+                    .get(self.wt_list.cursor)
+                    .map(|row| row.path.clone());
                 self.wt_rows = rows;
-                self.wt_cursor = self.wt_cursor.min(self.wt_rows.len().saturating_sub(1));
+                if let Some(index) =
+                    followed.and_then(|path| self.wt_rows.iter().position(|row| row.path == path))
+                {
+                    self.wt_list.cursor = index;
+                }
+                self.wt_list.cursor = self
+                    .wt_list
+                    .cursor
+                    .min(self.wt_rows.len().saturating_sub(1));
             }
             BgEvent::RepoFetchDone {
                 path,
@@ -1735,7 +864,7 @@ impl App {
                     if let Some(snap) = snapshot
                         && matches!(repo.state, RepoOpState::Idle)
                     {
-                        repo.snapshot = snap;
+                        repo.apply_op_snapshot(snap);
                         repo.pull_safe = queue;
                         if queue {
                             repo.state = RepoOpState::Queued(QueueOrigin::Auto);
@@ -1792,33 +921,33 @@ impl App {
     }
 
     /// Run a remote action (fetch/pull/merge/rebase/push) on all target
-    /// repos — directly for a single target or for a mode that only reads
-    /// from the remote, otherwise (mode writes to the remote, e.g. push,
-    /// and more than one repo is targeted) behind a confirmation naming the
-    /// mode and repo count.
+    /// repos — directly for a single target or for any mode but push,
+    /// otherwise (a push over more than one repo) behind a confirmation
+    /// naming the repo count.
     ///
     /// This is the single chokepoint for every outward-facing batch trigger
     /// (`Enter`, `p`, `P`, `f`), so a multi-repo push can never fire without
     /// the user seeing its scope first. Fetch/pull/merge/rebase only read
     /// from the remote and write locally — reverting a bad local result is
-    /// cheap, so they fan out without asking.
+    /// cheap, so they fan out without asking. Push is the one mode that
+    /// changes what's on the remote itself.
     fn run_action_on_targets(&mut self, mode: Mode) {
         let paths = self.target_paths();
         if paths.is_empty() {
             return;
         }
-        if paths.len() == 1 || !mode_writes_to_remote(mode) {
+        if paths.len() == 1 || mode != Mode::Push {
             let action = RemoteAction::from_mode(mode);
             for path in paths {
-                self.spawn_op(path, action.clone());
+                self.spawn_op(path, action);
             }
             return;
         }
         self.enqueue_confirm(ConfirmPromptState {
-            title: confirm_title_for_mode(mode),
-            subject: confirm_subject_for_mode(mode, paths.len()),
-            warning: confirm_warning_for_mode(mode),
-            action: ConfirmAction::RunMode { mode, paths },
+            title: "Push?",
+            subject: format!("Push to {} remotes", paths.len()),
+            warning: "Pushes local commits to each repository's remote.".into(),
+            action: ConfirmAction::PushBatch { paths },
         });
     }
 
@@ -1829,13 +958,20 @@ impl App {
     }
 
     fn queued_count(&self) -> usize {
-        self.repos.iter().filter(|r| r.is_queued()).count()
+        self.repos[..self.visible_len()]
+            .iter()
+            .filter(|r| r.is_queued())
+            .count()
     }
 }
 
 // ── Public entry point ────────────────────────────────────────────────────────
 
-pub async fn run(runner: GitRunner, config: &AppConfig, repositories: Vec<PathBuf>) -> Result<()> {
+/// Run the TUI until the user quits. Blocks the calling thread (the UI loop
+/// polls the terminal); background git work keeps running on the tokio
+/// runtime's worker threads, so this must be called inside a multi-thread
+/// runtime — as `#[tokio::main]` provides.
+pub fn run(runner: GitRunner, config: &AppConfig, repositories: Vec<PathBuf>) -> Result<()> {
     let mut terminal = setup_terminal()?;
     // Fetch is not a TUI batch mode (startup auto-fetch covers it).
     let mode = if config.mode == Mode::Fetch {
@@ -1844,6 +980,10 @@ pub async fn run(runner: GitRunner, config: &AppConfig, repositories: Vec<PathBu
         config.mode
     };
     let mut app = App::new(runner, mode, config.auto_stash, repositories.len());
+    app.fetch_on_start = config.fetch_on_start;
+    app.refresh_every = config.refresh_interval;
+    app.fetch_every = config.fetch_interval;
+    app.startup_notice = (!config.warnings.is_empty()).then(|| config.warnings.join("; "));
     app.start_loading(repositories);
 
     // Every routine error source (a failed git command, a bad panel fetch,
@@ -1853,12 +993,13 @@ pub async fn run(runner: GitRunner, config: &AppConfig, repositories: Vec<PathBu
     // before propagating: an early `?` here used to skip `restore_terminal`
     // entirely, leaving raw mode and the alternate screen engaged and the
     // user's shell looking broken until they blindly typed `reset`.
-    let outcome = run_event_loop(&mut terminal, &mut app).await;
+    let outcome = run_event_loop(&mut terminal, &mut app);
     restore_terminal(terminal)?;
     outcome
 }
 
-async fn run_event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+fn run_event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    let colors = ColorSupport::detect();
     // An idle gitbatch sitting on a couple hundred repos has no reason to
     // repaint 12.5 times a second: redraw only when a background event
     // landed, a key/paste/resize was handled, or something is mid-animation
@@ -1870,13 +1011,13 @@ async fn run_event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result
         let events_applied = app.drain_events();
         app.tick = app.tick.wrapping_add(1);
 
-        if !app.loading
-            && app.last_refresh.elapsed() >= Duration::from_secs(REFRESH_SECS)
-            && !app.any_working()
-            && app.auth_prompt.is_none()
-            && app.confirm_prompt.is_none()
-        {
-            app.spawn_refresh();
+        if app.is_idle() {
+            if app.refresh_due() {
+                app.spawn_refresh();
+            }
+            if app.fetch_due() {
+                app.spawn_background_fetch();
+            }
         }
 
         let notice_expired = app.expire_notice();
@@ -1887,7 +1028,10 @@ async fn run_event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result
                 app.needs_full_redraw = false;
                 terminal.clear()?;
             }
-            terminal.draw(|frame| draw(frame, app))?;
+            terminal.draw(|frame| {
+                draw(frame, app);
+                colors.apply(frame.buffer_mut());
+            })?;
             needs_redraw = false;
         }
 
@@ -1898,7 +1042,7 @@ async fn run_event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result
         match event::read()? {
             Event::Key(key)
                 if key.kind == KeyEventKind::Press
-                    && app.handle_key(key.code, key.modifiers).await? =>
+                    && app.handle_key(key.code, key.modifiers)? =>
             {
                 return Ok(());
             }
@@ -1916,57 +1060,44 @@ async fn run_event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result
 // ── Terminal setup ────────────────────────────────────────────────────────────
 
 fn setup_terminal() -> io::Result<DefaultTerminal> {
-    enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)?;
-    Ok(ratatui::init())
+    // Enables raw mode and the alternate screen, and installs a panic hook
+    // that restores both before the panic message is printed.
+    let terminal = ratatui::try_init()?;
+    execute!(io::stdout(), EnableBracketedPaste)?;
+    // ratatui's hook restores the terminal on *any* panic. A panic on a
+    // background worker is caught by `guarded` and reported as a failed
+    // result, so the UI keeps running — tearing the terminal down (and
+    // printing over the screen) for it would wreck the display. Only a panic
+    // on the UI thread gets the full teardown, plus bracketed-paste cleanup
+    // that ratatui's hook doesn't know about.
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if std::thread::current().name() == Some("main") {
+            let _ = execute!(io::stdout(), DisableBracketedPaste);
+            previous_hook(info);
+        }
+    }));
+    Ok(terminal)
 }
 
-fn restore_terminal(mut terminal: DefaultTerminal) -> io::Result<()> {
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        DisableBracketedPaste,
-        LeaveAlternateScreen
-    )?;
-    ratatui::restore();
-    Ok(())
-}
-
-// ── Multi-repo remote-op confirmation copy ────────────────────────────────
-
-fn confirm_title_for_mode(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Fetch => "Fetch?",
-        Mode::Pull => "Pull?",
-        Mode::Merge => "Merge?",
-        Mode::Rebase => "Rebase?",
-        Mode::Push => "Push?",
-    }
-}
-
-fn confirm_subject_for_mode(mode: Mode, count: usize) -> String {
-    match mode {
-        Mode::Push => format!("Push to {count} remotes"),
-        Mode::Fetch => format!("Fetch {count} repositories"),
-        Mode::Pull => format!("Pull {count} repositories"),
-        Mode::Merge => format!("Merge {count} repositories"),
-        Mode::Rebase => format!("Rebase {count} repositories"),
-    }
-}
-
-fn confirm_warning_for_mode(mode: Mode) -> String {
-    match mode {
-        Mode::Fetch => "Read-only, but reaches out to every remote below.".into(),
-        Mode::Pull => "Fast-forwards every repo below from its remote.".into(),
-        Mode::Merge => "Merges the upstream branch into every repo below.".into(),
-        Mode::Rebase => "Rewrites local history in every repo below.".into(),
-        Mode::Push => "Pushes local commits to every remote below.".into(),
-    }
+fn restore_terminal(terminal: DefaultTerminal) -> io::Result<()> {
+    execute!(io::stdout(), DisableBracketedPaste)?;
+    let restored = ratatui::try_restore();
+    // Dropped only now, so the cursor it hid is shown again on the normal
+    // screen rather than the alternate one.
+    drop(terminal);
+    restored
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    use super::{
+        state::{CommitField, PromptKind},
+        tasks::internal_error,
+        *,
+    };
 
     fn git_err(output: &str) -> crate::error::AppError {
         crate::error::AppError::GitCommandFailed {
@@ -2024,6 +1155,7 @@ mod tests {
             last_modified: None,
             commit_subject: String::new(),
             stash_count: 0,
+            head_oid: None,
         })
     }
 
@@ -2040,7 +1172,7 @@ mod tests {
         // bug would incorrectly pick this one up.
         let c = test_repo_view("c-dirty-unselected", true);
         app.repos = vec![a, b, c];
-        app.cursor = 2;
+        app.repo_list.cursor = 2;
 
         let dirty_targets = app.target_paths_where(|r| r.snapshot.dirty);
 
@@ -2056,7 +1188,7 @@ mod tests {
         let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
         app.loading = false;
         app.repos = vec![test_repo_view("only-repo", true)];
-        app.cursor = 0;
+        app.repo_list.cursor = 0;
 
         assert_eq!(
             app.target_paths_where(|r| r.snapshot.dirty),
@@ -2102,6 +1234,271 @@ mod tests {
         );
     }
 
+    /// Ctrl/Alt chords used to fall through to the plain letter they share a
+    /// key with: Ctrl+P pulled, Ctrl+F fetched, Ctrl+B opened branches and,
+    /// in worktree mode, Ctrl+D removed the worktree.
+    #[tokio::test]
+    async fn ctrl_and_alt_chords_do_not_trigger_plain_letter_commands() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.loading = false;
+        app.repos = vec![test_repo_view("repo", true)];
+        app.worktree_mode = true;
+        app.wt_rows = vec![WtDisplayRow {
+            path: PathBuf::from("repo.feature"),
+            display_name: "repo".into(),
+            wt_label: "[feature]".into(),
+            repo_path: PathBuf::from("repo"),
+            is_primary: false,
+            snapshot: None,
+        }];
+
+        let letters = "abcdfgilmnopqstuvwxyz";
+        let uppercase = "ADGLOPSUWXQ";
+        for key in letters.chars().chain(uppercase.chars()).chain(['?', ' ']) {
+            // Ctrl+C is the one deliberate chord: it quits.
+            for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+                if key == 'c' && mods == KeyModifiers::CONTROL {
+                    continue;
+                }
+                let quit = app.handle_key(KeyCode::Char(key), mods).unwrap();
+                assert!(!quit, "{mods:?}+{key} must not quit");
+            }
+        }
+
+        assert!(matches!(app.repos[0].state, RepoOpState::Idle));
+        assert!(app.pending_panel.is_none());
+        assert!(app.prompt.is_none());
+        assert!(app.confirm_prompt.is_none());
+        assert!(!app.show_help);
+        assert!(
+            app.worktree_mode,
+            "Ctrl/Alt+W must not toggle worktree mode"
+        );
+        assert_eq!(app.mode, Mode::Pull);
+        assert!(matches!(app.sort_mode, SortMode::Modified));
+    }
+
+    #[tokio::test]
+    async fn refresh_and_fetch_are_due_only_when_their_interval_has_passed() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.loading = false;
+
+        app.refresh_every = Some(Duration::ZERO);
+        app.fetch_every = Some(Duration::ZERO);
+        assert!(app.refresh_due() && app.fetch_due());
+
+        app.refresh_every = Some(Duration::from_secs(3600));
+        app.fetch_every = Some(Duration::from_secs(3600));
+        assert!(!app.refresh_due() && !app.fetch_due());
+
+        // `None` is "never", however long ago the last run was.
+        app.refresh_every = None;
+        app.fetch_every = None;
+        assert!(!app.refresh_due() && !app.fetch_due());
+    }
+
+    #[tokio::test]
+    async fn by_default_status_refreshes_but_remotes_are_fetched_only_at_startup() {
+        let app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        assert_eq!(app.refresh_every, Some(Duration::from_secs(30)));
+        assert_eq!(app.fetch_every, None);
+    }
+
+    #[tokio::test]
+    async fn background_work_waits_for_user_operations_and_dialogs() {
+        let mut app = app_with_upstream_repo();
+        app.loading = false;
+        assert!(app.is_idle());
+
+        app.repos[0].state = RepoOpState::Working;
+        assert!(!app.is_idle(), "an operation is running");
+
+        app.repos[0].state = RepoOpState::Idle;
+        app.loading = true;
+        assert!(!app.is_idle(), "still loading");
+    }
+
+    #[tokio::test]
+    async fn a_background_fetch_restarts_the_fetch_timer() {
+        let mut app = app_with_upstream_repo();
+        app.fetch_every = Some(Duration::from_secs(3600));
+        app.last_fetch = Instant::now() - Duration::from_secs(1);
+        let before = app.last_fetch;
+
+        app.spawn_background_fetch();
+
+        assert!(app.last_fetch > before);
+    }
+
+    fn snapshot_ahead(path: &str, ahead: u32) -> RepositorySnapshot {
+        let mut snapshot = test_repo_view(path, false).snapshot;
+        snapshot.branch.ahead = ahead;
+        snapshot
+    }
+
+    /// A refresh that began before an operation finished must not put its
+    /// older reading back over the operation's result.
+    #[tokio::test]
+    async fn a_refresh_started_before_an_operation_finished_does_not_overwrite_its_result() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.repos = vec![test_repo_view("repo", false)];
+        let path = app.repos[0].snapshot.path.clone();
+        let version_at_refresh_start = app.repos[0].version;
+
+        // The push finishes: ahead drops to 0.
+        app.apply_bg_event(BgEvent::LocalResult {
+            path: path.clone(),
+            label: "push",
+            result: Ok(String::new()),
+            snapshot: Some(snapshot_ahead("repo", 0)),
+        });
+        // Then the older refresh lands, still reporting 3 commits ahead.
+        app.apply_bg_event(BgEvent::RefreshComplete {
+            snapshots: vec![(path, version_at_refresh_start, snapshot_ahead("repo", 3))],
+        });
+
+        assert_eq!(app.repos[0].snapshot.branch.ahead, 0);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_started_after_the_operation_is_applied() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.repos = vec![test_repo_view("repo", false)];
+        let path = app.repos[0].snapshot.path.clone();
+        app.apply_bg_event(BgEvent::LocalResult {
+            path: path.clone(),
+            label: "commit",
+            result: Ok(String::new()),
+            snapshot: Some(snapshot_ahead("repo", 1)),
+        });
+        let version = app.repos[0].version;
+
+        app.apply_bg_event(BgEvent::RefreshComplete {
+            snapshots: vec![(path, version, snapshot_ahead("repo", 2))],
+        });
+
+        assert_eq!(app.repos[0].snapshot.branch.ahead, 2);
+    }
+
+    /// Two refreshes in flight at once don't invalidate each other.
+    #[tokio::test]
+    async fn refresh_results_do_not_bump_the_version() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.repos = vec![test_repo_view("repo", false)];
+        let path = app.repos[0].snapshot.path.clone();
+        let version = app.repos[0].version;
+
+        app.apply_bg_event(BgEvent::RefreshComplete {
+            snapshots: vec![(path.clone(), version, snapshot_ahead("repo", 1))],
+        });
+        app.apply_bg_event(BgEvent::RefreshComplete {
+            snapshots: vec![(path, version, snapshot_ahead("repo", 2))],
+        });
+
+        assert_eq!(app.repos[0].version, version);
+        assert_eq!(app.repos[0].snapshot.branch.ahead, 2);
+    }
+
+    fn worktree_row_at(path: &str) -> WtDisplayRow {
+        WtDisplayRow {
+            path: PathBuf::from(path),
+            display_name: "repo".into(),
+            wt_label: String::new(),
+            repo_path: PathBuf::from("repo"),
+            is_primary: false,
+            snapshot: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_worktree_reload_keeps_the_cursor_on_the_same_worktree_even_if_rows_move() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.wt_rows = vec![
+            worktree_row_at("/a"),
+            worktree_row_at("/b"),
+            worktree_row_at("/c"),
+        ];
+        app.wt_list.cursor = 1; // "/b"
+
+        // A refresh re-sorted the repos, so the reload lists them differently.
+        app.apply_bg_event(BgEvent::WorktreesReady(vec![
+            worktree_row_at("/c"),
+            worktree_row_at("/a"),
+            worktree_row_at("/b"),
+        ]));
+
+        assert_eq!(app.wt_rows[app.wt_list.cursor].path, PathBuf::from("/b"));
+    }
+
+    #[tokio::test]
+    async fn a_worktree_reload_clamps_the_cursor_when_its_row_is_gone() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.wt_rows = vec![
+            worktree_row_at("/a"),
+            worktree_row_at("/b"),
+            worktree_row_at("/c"),
+        ];
+        app.wt_list.cursor = 2; // "/c", which disappears
+
+        app.apply_bg_event(BgEvent::WorktreesReady(vec![worktree_row_at("/a")]));
+
+        assert_eq!(app.wt_list.cursor, 0);
+    }
+
+    fn app_with_upstream_repo() -> App {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 1);
+        let mut repo = test_repo_view("repo", false);
+        repo.snapshot.branch.upstream = Some("origin/main".into());
+        app.repos = vec![repo];
+        app
+    }
+
+    #[tokio::test]
+    async fn startup_fetches_every_repo_with_an_upstream_by_default() {
+        let mut app = app_with_upstream_repo();
+        app.post_load();
+        assert!(app.repos[0].fetching);
+    }
+
+    #[tokio::test]
+    async fn no_fetch_skips_the_startup_fetch() {
+        let mut app = app_with_upstream_repo();
+        app.fetch_on_start = false;
+        app.post_load();
+        assert!(!app.repos[0].fetching);
+        assert!(!app.loading, "loading still finishes");
+    }
+
+    #[allow(clippy::unused_async)] // must be a future for `guarded`
+    async fn explode() -> Result<String> {
+        panic!("boom");
+    }
+
+    /// A panicking task never sends its result event, which used to leave
+    /// the repo on "Working" forever. `guarded` turns it into an `Err`.
+    #[tokio::test]
+    async fn guarded_turns_a_task_panic_into_an_error_result() {
+        let result = guarded(explode(), |detail| Err(internal_error(detail))).await;
+
+        let message = result.unwrap_err().to_string();
+        assert!(message.starts_with("internal error:"), "{message}");
+    }
+
+    /// Windows reports AltGr as Ctrl+Alt; the characters it produces are text.
+    #[tokio::test]
+    async fn altgr_characters_are_not_swallowed() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.loading = false;
+
+        app.handle_key(
+            KeyCode::Char('?'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        )
+        .unwrap();
+
+        assert!(app.show_help);
+    }
+
     #[tokio::test]
     async fn ctrl_c_quits_even_when_prompt_is_open() {
         let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
@@ -2117,7 +1514,6 @@ mod tests {
 
         let quit = app
             .handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL)
-            .await
             .unwrap();
         assert!(quit);
     }

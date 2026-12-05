@@ -4,7 +4,10 @@ use crate::{
 };
 
 pub async fn run(cli: Cli) -> Result<()> {
-    let config = AppConfig::load(cli)?;
+    let config = AppConfig::load(&cli)?;
+    for warning in &config.warnings {
+        eprintln!("gitbatch: {warning}");
+    }
     let trace_path = config
         .trace
         .then(|| {
@@ -17,8 +20,8 @@ pub async fn run(cli: Cli) -> Result<()> {
     let repositories = discover_repositories(&config.directories, config.depth)?;
 
     if config.quick {
-        quick::run(&runner, repositories, config.mode).await
+        quick::run(&runner, repositories, config.mode, config.auto_stash).await
     } else {
-        tui::run(runner, &config, repositories).await
+        tui::run(runner, &config, repositories)
     }
 }

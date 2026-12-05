@@ -1,10 +1,30 @@
 //! Rendering: turns `App` state into ratatui widgets. Every function here
-//! takes `&App`/`&mut App` (never owns state), and the palette/icon/symbol
-//! constants it draws with live in the parent module (`tui`) alongside
-//! `App` itself — `use super::*` pulls in both, plus the crate- and
-//! std-level imports `tui/mod.rs` already brought in.
+//! takes `&App`/`&mut App` (never owns state); the palette, icons and layout
+//! constants it draws with live in `theme.rs`.
 
-use super::*;
+use std::{collections::HashMap, fmt::Write as _, path::Path, time::SystemTime};
+
+use ratatui::{
+    prelude::*,
+    widgets::{Block, Borders, Cell, Clear, Gauge, Paragraph, Row, Table},
+};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use super::{
+    App, ColWidths,
+    state::{
+        AuthPromptState, CommitField, ConfirmAction, ConfirmPromptState, CredentialField,
+        PanelKind, PromptKind, PromptState, RepoOpState, RepoView, SortMode, branch_text,
+    },
+    worktree::WtDisplayRow,
+};
+// The palette is ~80 constants; naming each import would just be noise.
+#[allow(clippy::wildcard_imports)]
+use super::theme::*;
+use crate::{
+    git::{RemoteAction, RepositorySnapshot},
+    mode::Mode,
+};
 
 // ── Drawing ───────────────────────────────────────────────────────────────────
 
@@ -39,7 +59,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     {
         let repo_header = app
             .repos
-            .get(app.cursor)
+            .get(app.repo_list.cursor)
             .map(|r| format!("  {}  {}", r.snapshot.name, r.snapshot.branch.name))
             .unwrap_or_default();
         if app.panel.is_some() {
@@ -153,6 +173,8 @@ fn draw_title_bar(frame: &mut Frame, app: &App, area: Rect) {
         .filter(|r| matches!(r.state, RepoOpState::Working))
         .count();
     let total_repos = app.repos.len();
+    let shown_repos = app.visible_len();
+    let hidden_selected = app.hidden_selected_count();
     let sort_label = match app.sort_mode {
         SortMode::Name => "name",
         SortMode::Modified => "time",
@@ -164,9 +186,22 @@ fn draw_title_bar(frame: &mut Frame, app: &App, area: Rect) {
         .add_modifier(Modifier::BOLD);
 
     let left = format!(" gitbatch {}", crate::version::VERSION);
-    let mut right_parts: Vec<Vec<Span>> = vec![vec![Span::raw(format!("repos:{total_repos}"))]];
-    if queued > 0 {
-        right_parts.push(vec![Span::raw(format!("selected:{queued}"))]);
+    let repos_label = if app.filter.is_empty() {
+        format!("repos:{total_repos}")
+    } else {
+        format!("repos:{shown_repos}/{total_repos}")
+    };
+    let mut right_parts: Vec<Vec<Span>> = vec![vec![Span::raw(repos_label)]];
+    if !app.filter.is_empty() {
+        right_parts.push(vec![Span::raw(format!("filter:{}", app.filter))]);
+    }
+    if queued > 0 || hidden_selected > 0 {
+        let hidden_note = if hidden_selected > 0 {
+            format!(" (+{hidden_selected} hidden)")
+        } else {
+            String::new()
+        };
+        right_parts.push(vec![Span::raw(format!("selected:{queued}{hidden_note}"))]);
     }
     if working > 0 {
         right_parts.push(vec![Span::raw(format!("working:{working}"))]);
@@ -203,18 +238,22 @@ fn draw_title_bar(frame: &mut Frame, app: &App, area: Rect) {
 
 /// Shared per-row visuals — style, the cursor/icon/name/stash cell, and the
 /// message text — used by both the repo table and the worktree table.
+/// Colours, icon and message of one table row. `snapshot` is what the row
+/// describes — the repo's own, or (worktree mode) that of a linked checkout —
+/// while `repo` supplies the operation state, which belongs to the owner.
 fn repo_row_visual(
     repo: &RepoView,
+    snapshot: &RepositorySnapshot,
     display_name: &str,
     selected: bool,
     tick: u64,
     repo_col_w: u16,
 ) -> (Style, Cell<'static>, String) {
-    let dirty = repo.snapshot.dirty;
-    let no_upstream = repo.snapshot.branch.no_upstream;
-    let pull_conflict = repo.snapshot.branch.behind > 0 && !repo.pull_safe;
-    let conflict = repo.snapshot.has_conflicts || pull_conflict;
-    let has_local = !conflict && (repo.snapshot.branch.ahead > 0 || dirty);
+    let dirty = snapshot.dirty;
+    let no_upstream = snapshot.branch.no_upstream;
+    let pull_conflict = snapshot.branch.behind > 0 && !repo.pull_safe;
+    let conflict = snapshot.has_conflicts || pull_conflict;
+    let has_local = !conflict && (snapshot.branch.ahead > 0 || dirty);
     let style = repo
         .state
         .row_style(conflict, has_local, no_upstream, selected);
@@ -222,8 +261,7 @@ fn repo_row_visual(
     let icon = if fetch_spin {
         SPINNER[(tick / 2) as usize % SPINNER.len()]
     } else {
-        repo.state
-            .status_icon(conflict, has_local, no_upstream, tick)
+        repo.state.status_icon(conflict, has_local, tick)
     };
     // Muted marker for a failed startup fetch — only when nothing more
     // important occupies the icon column.
@@ -232,8 +270,8 @@ fn repo_row_visual(
         && icon == " "
         && matches!(repo.state, RepoOpState::Idle);
     let cursor_sym = if selected { ICON_CURSOR } else { " " };
-    let stash_badge = if repo.snapshot.stash_count > 0 {
-        format!(" {{{}}}", repo.snapshot.stash_count)
+    let stash_badge = if snapshot.stash_count > 0 {
+        format!(" {{{}}}", snapshot.stash_count)
     } else {
         String::new()
     };
@@ -265,9 +303,32 @@ fn repo_row_visual(
         };
     let msg_text = match &repo.state {
         RepoOpState::Fail { message: m, .. } => m.clone(),
-        _ => repo.snapshot.commit_subject.clone(),
+        _ => snapshot.commit_subject.clone(),
     };
     (style, repo_cell, msg_text)
+}
+
+/// What the worktree column shows for `row`: `[dir]` (nothing for a repo
+/// with a single checkout) followed by the branch of *that* checkout.
+fn wt_label_text(row: &WtDisplayRow, owner: Option<&RepoView>) -> String {
+    let branch = match (&row.snapshot, owner) {
+        (Some(snapshot), _) => branch_text(&snapshot.branch),
+        (None, Some(owner)) => owner.branch_display(),
+        (None, None) => String::new(),
+    };
+    match (row.wt_label.is_empty(), branch.is_empty()) {
+        (true, _) => branch,
+        (false, true) => row.wt_label.clone(),
+        (false, false) => format!("{} {branch}", row.wt_label),
+    }
+}
+
+/// The repos by their own path, for pairing worktree rows with their owner.
+fn owners_by_path(repos: &[RepoView]) -> HashMap<&Path, &RepoView> {
+    repos
+        .iter()
+        .map(|repo| (repo.snapshot.path.as_path(), repo))
+        .collect()
 }
 
 /// Recompute repo-table column widths from current repo/worktree data — an
@@ -319,9 +380,14 @@ fn compute_col_widths(app: &App, area_width: u16, inner_w: usize, in_wt: bool) -
     let digits = |n: u32| n.checked_ilog10().unwrap_or(0) as usize + 1;
 
     let max_branch = if in_wt {
+        let owners = owners_by_path(&app.repos);
         app.wt_rows
             .iter()
-            .map(|r| r.wt_label.chars().count())
+            .map(|r| {
+                wt_label_text(r, owners.get(r.repo_path.as_path()).copied())
+                    .chars()
+                    .count()
+            })
             .max()
             .unwrap_or(6)
     } else {
@@ -383,33 +449,18 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let viewport_h = area.height.saturating_sub(if show_header { 3 } else { 2 }) as usize;
 
     // ── update scroll offset ──────────────────────────────────────────────
-    let (cursor, total) = if in_wt {
-        (app.wt_cursor, app.wt_rows.len())
+    let total = if in_wt {
+        app.wt_rows.len()
     } else {
-        (app.cursor, app.repos.len())
+        app.visible_len()
     };
-    if total > 0 {
-        if in_wt {
-            if cursor < app.wt_offset {
-                app.wt_offset = cursor;
-            } else if viewport_h > 0 && cursor >= app.wt_offset + viewport_h {
-                app.wt_offset = cursor + 1 - viewport_h;
-            }
-            app.wt_offset = app.wt_offset.min(total.saturating_sub(viewport_h));
-        } else {
-            if cursor < app.table_offset {
-                app.table_offset = cursor;
-            } else if viewport_h > 0 && cursor >= app.table_offset + viewport_h {
-                app.table_offset = cursor + 1 - viewport_h;
-            }
-            app.table_offset = app.table_offset.min(total.saturating_sub(viewport_h));
-        }
-    }
-    let visible_start = if in_wt {
-        app.wt_offset
+    let list = if in_wt {
+        &mut app.wt_list
     } else {
-        app.table_offset
+        &mut app.repo_list
     };
+    list.scroll_into_view(total, viewport_h);
+    let visible_start = list.offset;
     let visible_end = (visible_start + viewport_h).min(total);
 
     let msg_col_w = (inner_w as u16)
@@ -447,27 +498,30 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
     let msg_scroll = app.msg_scroll;
 
     let rows: Vec<Row<'static>> = if in_wt {
+        // Paired by path, not a captured index: `repos` can be re-sorted
+        // (periodic refresh) after worktrees were loaded, and an index would
+        // silently pair a row with whatever repo now sits at that slot.
+        let owners = owners_by_path(&app.repos);
         app.wt_rows[visible_start..visible_end]
             .iter()
             .enumerate()
             .map(|(vi, wt_row)| {
                 let i = visible_start + vi;
-                let selected = i == app.wt_cursor;
-                // Looked up by path, not a captured index: `repos` can be
-                // re-sorted (periodic refresh) after worktrees were loaded,
-                // and an index would silently pair this row with whatever
-                // repo now sits at that slot instead of its actual owner.
-                let Some(repo) = app
-                    .repos
-                    .iter()
-                    .find(|r| r.snapshot.path == wt_row.repo_path)
-                else {
+                let selected = i == app.wt_list.cursor;
+                let Some(&repo) = owners.get(wt_row.repo_path.as_path()) else {
                     return Row::new([Cell::from(wt_row.display_name.clone())])
                         .style(Style::default().fg(C_DIM_FG));
                 };
-                let (style, repo_cell, msg_text) =
-                    repo_row_visual(repo, &wt_row.display_name, selected, tick, repo_col_w);
-                let label = truncate(&wt_row.wt_label, branch_col_w as usize);
+                let snapshot = wt_row.snapshot.as_ref().unwrap_or(&repo.snapshot);
+                let (style, repo_cell, msg_text) = repo_row_visual(
+                    repo,
+                    snapshot,
+                    &wt_row.display_name,
+                    selected,
+                    tick,
+                    repo_col_w,
+                );
+                let label = truncate(&wt_label_text(wt_row, Some(repo)), branch_col_w as usize);
                 let msg = truncate(&msg_text, msg_col_w);
                 Row::new([repo_cell, Cell::from(label), Cell::from(msg)]).style(style)
             })
@@ -478,9 +532,15 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
             .enumerate()
             .map(|(vi, repo)| {
                 let i = visible_start + vi;
-                let selected = i == app.cursor;
-                let (style, repo_cell, msg_text) =
-                    repo_row_visual(repo, &repo.snapshot.name, selected, tick, repo_col_w);
+                let selected = i == app.repo_list.cursor;
+                let (style, repo_cell, msg_text) = repo_row_visual(
+                    repo,
+                    &repo.snapshot,
+                    &repo.snapshot.name,
+                    selected,
+                    tick,
+                    repo_col_w,
+                );
 
                 let branch_cell: Cell<'static> =
                     Cell::from(truncate(&repo.branch_display(), branch_col_w as usize));
@@ -521,6 +581,11 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     if visible_end < total {
         block = block.title_bottom(Line::from(Span::styled(" more below ", dim)).centered());
+    }
+    if !in_wt && total == 0 && !app.filter.is_empty() {
+        block = block.title_bottom(
+            Line::from(Span::styled(" no repository matches the filter ", dim)).centered(),
+        );
     }
 
     let mut table = Table::new(rows, widths)
@@ -578,9 +643,11 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     // center slot for its ~3s lifetime — it's the only place those messages
     // are visible at all, so it must outrank the per-repo status line.
     let notice = app.active_notice();
-    let center = if let Some(notice) = notice {
+    let center = if app.filter_editing {
+        format!(" /{}▏", app.filter)
+    } else if let Some(notice) = notice {
         format!(" {notice}")
-    } else if let Some(repo) = app.repos.get(app.cursor) {
+    } else if let Some(repo) = app.current() {
         match &repo.state {
             RepoOpState::Success(m) => format!(" ✓ {m}"),
             RepoOpState::Fail { message: m, .. } => format!(" ✗ {m}"),
@@ -622,7 +689,13 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let total_w = area.width as usize;
-    let right: String = if app.worktree_mode {
+    let right: String = if app.filter_editing {
+        fit_hint(
+            &["  Enter:keep  Esc:clear ", "  Enter  Esc ", "  Esc "],
+            total_w,
+            mode_w,
+        )
+    } else if app.worktree_mode {
         fit_hint(
             &[
                 "  n:new  d:rm  L:lock  X:prune  W:exit ",
@@ -649,13 +722,11 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 mode_w,
             ),
         }
-    } else if let Some(repo) = app.repos.get(app.cursor) {
+    } else if let Some(repo) = app.current() {
         match &repo.state {
-            RepoOpState::Success(_) | RepoOpState::Fail { .. } => fit_hint(
-                &["  c/Esc:clear ", "  c/Esc ", "  ?:help "],
-                total_w,
-                mode_w,
-            ),
+            RepoOpState::Success(_) | RepoOpState::Fail { .. } => {
+                fit_hint(&["  Esc:clear ", "  Esc ", "  ?:help "], total_w, mode_w)
+            }
             RepoOpState::Working => fit_hint(
                 &["  working… ", "  working… ", "  working… "],
                 total_w,
@@ -667,14 +738,14 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
             // repo" or "12 selected" before it runs, not after.
             _ if repo.snapshot.dirty => {
                 let scoped = format!(
-                    "  {} · c:commit  S:stash  TAB:lazygit ",
+                    "  {} · c:commit  s:stash  TAB:lazygit ",
                     app.selection_scope_label()
                 );
                 fit_hint(
                     &[
                         &scoped,
-                        "  c:commit  S:stash  TAB:lazygit ",
-                        "  c  S  TAB ",
+                        "  c:commit  s:stash  TAB:lazygit ",
+                        "  c  s  TAB ",
                         "  ?:help ",
                     ],
                     total_w,
@@ -718,7 +789,7 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     let center_w = total_w.saturating_sub(mode_w + right_w);
     let center_trimmed = truncate(&center, center_w.saturating_sub(1));
     let pad = center_w.saturating_sub(center_trimmed.chars().count() + 1);
-    let center_style = if notice.is_some() {
+    let center_style = if notice.is_some() || app.filter_editing {
         Style::default()
             .fg(C_NOTICE_FG)
             .add_modifier(Modifier::BOLD)
@@ -797,30 +868,14 @@ fn icon_kv_line(glyph: &'static str, desc: &'static str, color: Color) -> Line<'
 }
 
 fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
-    let popup_w = 78u16.min(area.width.saturating_sub(4));
-    let popup_h = 35u16.min(area.height.saturating_sub(2));
-    let popup_area = centered_rect(popup_w, popup_h, area);
-
-    frame.render_widget(Clear, popup_area);
-    frame.render_widget(popup_block("Help"), popup_area);
-
-    let inner = popup_area.inner(Margin {
-        horizontal: 2,
-        vertical: 1,
-    });
-    if inner.width < 20 || inner.height < 3 {
-        return;
-    }
-
-    const KEYS_H: u16 = 23;
-    const ICONS_H: u16 = 10;
-
     let left_lines = vec![
         section_line("Navigation"),
         kv_line("j/k ↑↓", "move cursor"),
-        kv_line("g/G", "top / bottom"),
-        kv_line("PgUp/PgDn", "jump page"),
-        kv_line("← / →", "scroll message"),
+        kv_line("< / >", "top / bottom"),
+        kv_line(", / .", "page up / down"),
+        kv_line("h/l ← →", "scroll message"),
+        kv_line("R", "refresh now"),
+        kv_line("/", "filter repos (Esc clears)"),
         Line::from(""),
         section_line("Git"),
         kv_line("f", "fetch"),
@@ -833,7 +888,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
         kv_line("n", "new branch"),
         kv_line("u", "set upstream"),
         kv_line("U", "reset to upstream"),
-        kv_line("S / O / D", "stash/pop/drop"),
+        kv_line("s / g / d", "stash / pop / drop"),
         Line::from(""),
         section_line("Worktrees"),
         kv_line("W", "toggle worktree view"),
@@ -844,6 +899,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
     let right_lines = vec![
         section_line("Batch (select to apply to all)"),
         kv_line("Space", "select / deselect repo"),
+        kv_line("Shift+↑/↓", "select a range"),
         kv_line("a / A", "select all / clear all"),
         kv_line("Enter", "run mode on selection"),
         kv_line("", "(push to >1 repo confirms"),
@@ -852,7 +908,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
         kv_line("", "selection when non-empty"),
         section_line("Panels"),
         kv_line("b", "branches"),
-        kv_line("s", "status"),
+        kv_line("i", "info (git status)"),
         kv_line("v", "commits"),
         kv_line("q / Esc", "close panel"),
         Line::from(""),
@@ -904,11 +960,31 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
         icon_kv_line("{N}", "stash — repo has N stashed changesets", C_STASH_FG),
     ];
 
-    if inner.height >= KEYS_H + ICONS_H {
+    // Sized from the content, so adding a key can never clip the legend.
+    let keys_h = left_lines.len().max(right_lines.len()) as u16;
+    let icons_h = icon_lines.len() as u16;
+    // 84 columns: the right-hand column's notes are 25 characters wide.
+    let popup_w = 84u16.min(area.width.saturating_sub(4));
+    // +2: the popup's top and bottom margin.
+    let popup_h = (keys_h + icons_h + 2).min(area.height.saturating_sub(2));
+    let popup_area = centered_rect(popup_w, popup_h, area);
+
+    frame.render_widget(Clear, popup_area);
+    frame.render_widget(popup_block("Help"), popup_area);
+
+    let inner = popup_area.inner(Margin {
+        horizontal: 2,
+        vertical: 1,
+    });
+    if inner.width < 20 || inner.height < 3 {
+        return;
+    }
+
+    if inner.height >= keys_h + icons_h {
         // Tall terminal: two keybinding columns with the legend below.
         *scroll = 0;
         let [keys_area, icons_area] =
-            Layout::vertical([Constraint::Length(KEYS_H), Constraint::Fill(1)]).areas(inner);
+            Layout::vertical([Constraint::Length(keys_h), Constraint::Fill(1)]).areas(inner);
         let half = keys_area.width / 2;
         let [left_area, right_area] =
             Layout::horizontal([Constraint::Length(half), Constraint::Fill(1)]).areas(keys_area);
@@ -1028,9 +1104,12 @@ fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &
             Style::default().fg(C_DIM_FG),
         )));
     }
+    // The cursor row is drawn with a `▶ ` prefix; leave the same gutter on
+    // the others of a navigable panel so the columns stay lined up.
+    let gutter = if panel.cursor.is_some() { "  " } else { "" };
     for (i, line) in panel.lines[start..end].iter().enumerate() {
         let idx = start + i;
-        if panel.is_navigable() && idx == panel.cursor {
+        if panel.cursor == Some(idx) {
             lines.push(Line::from(Span::styled(
                 format!("▶ {line}"),
                 Style::default()
@@ -1040,13 +1119,13 @@ fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &
             )));
         } else if line.trim_start().starts_with('*') {
             lines.push(Line::from(Span::styled(
-                line.as_str(),
+                format!("{gutter}{line}"),
                 Style::default()
                     .fg(C_BRANCH_CUR)
                     .add_modifier(Modifier::BOLD),
             )));
         } else {
-            lines.push(Line::from(line.as_str()));
+            lines.push(Line::from(format!("{gutter}{line}")));
         }
     }
     if end < panel.lines.len() {
@@ -1429,5 +1508,407 @@ mod tests {
     #[test]
     fn truncate_zero_budget_is_empty() {
         assert_eq!(truncate("main", 0), "");
+    }
+
+    // ── Rendering through ratatui's TestBackend ───────────────────────────────
+
+    use ratatui::{Terminal, backend::TestBackend};
+
+    use crate::{
+        git::{BranchStatus, GitRunner, RepositorySnapshot},
+        tui::state::{ConfirmAction, ConfirmPromptState, PanelState},
+    };
+
+    fn repo(name: &str, branch: &str, ahead: u32, behind: u32) -> RepoView {
+        RepoView::new(RepositorySnapshot {
+            path: std::path::PathBuf::from(name),
+            name: name.to_string(),
+            branch: BranchStatus {
+                name: branch.to_string(),
+                upstream: Some(format!("origin/{branch}")),
+                ahead,
+                behind,
+                ..BranchStatus::default()
+            },
+            dirty: false,
+            has_conflicts: false,
+            last_modified: None,
+            commit_subject: "a commit subject".into(),
+            stash_count: 0,
+            head_oid: None,
+        })
+    }
+
+    fn app_with(repos: Vec<RepoView>) -> App {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.loading = false;
+        app.repos = repos;
+        app
+    }
+
+    /// Render `app` into a `width`×`height` terminal and return the screen as
+    /// one string per row.
+    fn render(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| draw(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        buffer
+            .content()
+            .chunks(usize::from(width))
+            .map(|row| {
+                row.iter()
+                    .map(ratatui::buffer::Cell::symbol)
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        render(app, width, height).join("\n")
+    }
+
+    #[test]
+    fn repo_table_shows_every_repo_with_its_branch() {
+        let mut app = app_with(vec![
+            repo("alpha", "main", 0, 0),
+            repo("beta", "develop", 2, 0),
+            repo("gamma", "main", 0, 3),
+        ]);
+
+        let text = screen(&mut app, 100, 20);
+
+        for needle in ["alpha", "beta", "gamma", "develop"] {
+            assert!(text.contains(needle), "{needle} missing from:\n{text}");
+        }
+    }
+
+    #[test]
+    fn current_row_is_marked_with_the_cursor_icon() {
+        let mut app = app_with(vec![
+            repo("alpha", "main", 0, 0),
+            repo("beta", "main", 0, 0),
+        ]);
+        app.repo_list.cursor = 1;
+
+        let rows = render(&mut app, 100, 20);
+
+        let beta = rows.iter().find(|row| row.contains("beta")).unwrap();
+        let alpha = rows.iter().find(|row| row.contains("alpha")).unwrap();
+        assert!(beta.contains(ICON_CURSOR), "{beta}");
+        assert!(!alpha.contains(ICON_CURSOR), "{alpha}");
+    }
+
+    #[test]
+    fn tiny_terminal_shows_a_hint_instead_of_the_table() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+
+        let text = screen(&mut app, MIN_WIDTH - 1, MIN_HEIGHT - 1);
+
+        assert!(!text.contains("alpha"), "{text}");
+        assert!(
+            text.to_lowercase().contains("small") || text.to_lowercase().contains("resize"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn every_terminal_size_renders_without_panicking() {
+        // Includes degenerate sizes around the minimums, and a CJK repo name
+        // whose width is not its char count.
+        let mut app = app_with(vec![
+            repo("alpha", "main", 1, 1),
+            repo(
+                "仓库仓库仓库仓库仓库",
+                "feature/a-very-long-branch-name-indeed",
+                10,
+                20,
+            ),
+        ]);
+        for (width, height) in [
+            (1, 1),
+            (10, 3),
+            (49, 7),
+            (50, 8),
+            (51, 9),
+            (80, 24),
+            (200, 60),
+        ] {
+            render(&mut app, width, height);
+        }
+        for (width, height) in [(50, 8), (80, 24)] {
+            app.show_help = true;
+            render(&mut app, width, height);
+            app.show_help = false;
+            app.panel = Some(PanelState::new_navigable(
+                PanelKind::Branches,
+                "Branches".into(),
+                "* main abc msg\n  feature abc msg",
+            ));
+            render(&mut app, width, height);
+            app.panel = None;
+            app.confirm_prompt = Some(ConfirmPromptState {
+                title: "Push?",
+                subject: "2 repos".into(),
+                warning: String::new(),
+                action: ConfirmAction::PushBatch { paths: Vec::new() },
+            });
+            render(&mut app, width, height);
+            app.confirm_prompt = None;
+        }
+    }
+
+    #[test]
+    fn help_popup_lists_the_main_commands() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.show_help = true;
+
+        let text = screen(&mut app, 100, 60);
+
+        for needle in ["Enter", "Space", "fetch", "pull", "push", "commit", "stash"] {
+            assert!(
+                text.to_lowercase().contains(&needle.to_lowercase()),
+                "{needle} missing from help:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn help_notes_are_not_clipped_at_a_normal_terminal_width() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.show_help = true;
+
+        let text = screen(&mut app, 100, 40);
+
+        for note in ["(push to >1 repo confirms", "selection when non-empty"] {
+            assert!(text.contains(note), "{note:?} clipped:\n{text}");
+        }
+    }
+
+    #[test]
+    fn help_popup_documents_the_new_keys() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.show_help = true;
+
+        let text = screen(&mut app, 100, 40);
+
+        for needle in [
+            "< / >",
+            ", / .",
+            "h/l",
+            "R ",
+            "s / g / d",
+            "info (git status)",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing:\n{text}");
+        }
+        for stale in ["g/G", "S / O / D", "status\n"] {
+            assert!(!text.contains(stale), "{stale:?} still documented:\n{text}");
+        }
+    }
+
+    fn filtered_app(filter: &str, editing: bool) -> App {
+        let mut app = app_with(vec![
+            repo("alpha", "main", 0, 0),
+            repo("alpine", "main", 0, 0),
+            repo("beta", "main", 0, 0),
+            repo("gamma", "main", 0, 0),
+        ]);
+        app.sort();
+        app.set_filter(filter.to_string());
+        app.filter_editing = editing;
+        app
+    }
+
+    #[test]
+    fn filtered_out_repos_are_not_drawn_and_the_title_counts_them() {
+        let mut app = filtered_app("alp", false);
+
+        let text = screen(&mut app, 100, 20);
+
+        assert!(text.contains("alpha") && text.contains("alpine"), "{text}");
+        assert!(!text.contains("beta") && !text.contains("gamma"), "{text}");
+        assert!(text.contains("repos:2/4"), "{text}");
+        assert!(text.contains("filter:alp"), "{text}");
+    }
+
+    #[test]
+    fn typing_a_filter_shows_the_input_and_its_keys_in_the_bottom_bar() {
+        let mut app = filtered_app("alp", true);
+
+        let rows = render(&mut app, 100, 20);
+
+        let bottom = rows.last().unwrap();
+        assert!(bottom.contains("/alp"), "{bottom}");
+        assert!(bottom.contains("Enter:keep"), "{bottom}");
+        assert!(
+            !bottom.contains("?:help"),
+            "`?` is text while typing: {bottom}"
+        );
+    }
+
+    #[test]
+    fn a_filter_without_matches_says_so() {
+        let mut app = filtered_app("zzz", false);
+
+        let text = screen(&mut app, 100, 20);
+
+        assert!(text.contains("no repository matches the filter"), "{text}");
+        assert!(text.contains("repos:0/4"), "{text}");
+    }
+
+    #[test]
+    fn hidden_selected_repos_are_reported_in_the_title() {
+        let mut app = app_with(vec![
+            repo("alpha", "main", 0, 0),
+            repo("beta", "main", 0, 0),
+        ]);
+        app.sort();
+        app.repos[0].state = RepoOpState::Queued(crate::tui::state::QueueOrigin::User);
+        app.set_filter("bet".into());
+
+        let text = screen(&mut app, 100, 20);
+
+        assert!(text.contains("selected:0 (+1 hidden)"), "{text}");
+    }
+
+    #[test]
+    fn help_documents_the_filter_and_range_keys() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.show_help = true;
+
+        let text = screen(&mut app, 100, 40);
+
+        for needle in ["filter repos", "Shift+↑/↓", "select a range"] {
+            assert!(text.contains(needle), "{needle:?} missing:\n{text}");
+        }
+    }
+
+    #[test]
+    fn branch_panel_highlights_the_cursor_line() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.panel = Some(PanelState::new_navigable(
+            PanelKind::Branches,
+            "Branches".into(),
+            "* main abc msg\n  feature abc msg",
+        ));
+        app.panel.as_mut().unwrap().cursor = Some(1);
+
+        let rows = render(&mut app, 100, 24);
+
+        let marked: Vec<&String> = rows.iter().filter(|row| row.contains('▶')).collect();
+        assert_eq!(marked.len(), 1, "{rows:#?}");
+        assert!(marked[0].contains("feature"), "{}", marked[0]);
+    }
+
+    fn worktree_row(path: &str, label: &str, owner: &str, own: Option<RepoView>) -> WtDisplayRow {
+        WtDisplayRow {
+            path: path.into(),
+            display_name: owner.into(),
+            wt_label: label.into(),
+            repo_path: owner.into(),
+            is_primary: label == "[main]",
+            snapshot: own.map(|view| {
+                let mut snapshot = view.snapshot;
+                snapshot.commit_subject = "work in the linked checkout".into();
+                snapshot
+            }),
+        }
+    }
+
+    #[test]
+    fn a_linked_worktree_row_shows_its_own_branch_and_commit_not_the_owners() {
+        let mut app = app_with(vec![repo("app", "main", 0, 0)]);
+        app.worktree_mode = true;
+        app.wt_rows = vec![
+            worktree_row("app", "[main]", "app", None),
+            worktree_row(
+                "app.fix",
+                "[app.fix]",
+                "app",
+                Some(repo("app", "bugfix", 3, 0)),
+            ),
+        ];
+
+        let rows = render(&mut app, 110, 20);
+
+        let owner_row = rows
+            .iter()
+            .find(|r| r.contains("[main]"))
+            .expect("primary row");
+        assert!(owner_row.contains("main"), "{owner_row}");
+        assert!(owner_row.contains("a commit subject"), "{owner_row}");
+
+        let linked = rows
+            .iter()
+            .find(|r| r.contains("[app.fix]"))
+            .expect("linked row");
+        assert!(linked.contains("bugfix"), "own branch: {linked}");
+        assert!(linked.contains(ICON_AHEAD), "own ahead count: {linked}");
+        assert!(
+            linked.contains("work in the linked checkout"),
+            "own commit: {linked}"
+        );
+        assert!(
+            !linked.contains("a commit subject"),
+            "not the owner's: {linked}"
+        );
+    }
+
+    #[test]
+    fn a_repo_with_one_checkout_shows_just_its_branch_in_the_worktree_column() {
+        let mut app = app_with(vec![repo("solo", "develop", 0, 0)]);
+        app.worktree_mode = true;
+        app.wt_rows = vec![worktree_row("solo", "", "solo", None)];
+
+        let rows = render(&mut app, 100, 12);
+
+        let row = rows.iter().find(|r| r.contains("solo")).expect("row");
+        assert!(row.contains("develop"), "{row}");
+        assert_eq!(
+            row.matches("solo").count(),
+            1,
+            "name is not repeated: {row}"
+        );
+    }
+
+    #[test]
+    fn branch_panel_rows_stay_aligned_with_the_cursor_row() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.panel = Some(PanelState::new_navigable(
+            PanelKind::Branches,
+            "Branches".into(),
+            "* main  now  tip\n  feature  now  wip\n  other  now  wip",
+        ));
+        app.panel.as_mut().unwrap().cursor = Some(1);
+
+        let rows = render(&mut app, 100, 24);
+
+        // Column (in characters) at which a branch name starts on its row.
+        let column = |name: &str| {
+            let row = rows
+                .iter()
+                .find(|row| row.contains(name) && row.contains("now"))
+                .unwrap_or_else(|| panic!("{name} missing: {rows:#?}"));
+            row[..row.find(name).unwrap()].chars().count()
+        };
+        assert_eq!(column("main"), column("feature"));
+        assert_eq!(column("feature"), column("other"));
+    }
+
+    #[test]
+    fn confirm_popup_shows_title_subject_and_warning() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.confirm_prompt = Some(ConfirmPromptState {
+            title: "Drop Stash?",
+            subject: "3 repos".into(),
+            warning: "cannot be undone".into(),
+            action: ConfirmAction::StashDrop { paths: Vec::new() },
+        });
+
+        let text = screen(&mut app, 100, 24);
+
+        for needle in ["Drop Stash?", "3 repos", "cannot be undone"] {
+            assert!(text.contains(needle), "{needle} missing:\n{text}");
+        }
     }
 }

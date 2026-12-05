@@ -32,39 +32,92 @@ pub struct RepositorySnapshot {
     pub commit_subject: String,
     /// Number of stash entries.
     pub stash_count: usize,
+    /// Commit HEAD pointed at when this was read (`None` on a repo with no
+    /// commits). Lets [`RepositorySnapshot::refresh`] skip re-reading the
+    /// commit's date and subject while HEAD hasn't moved.
+    pub head_oid: Option<String>,
+}
+
+const STATUS_ARGS: [&str; 5] = [
+    "status",
+    "--porcelain=v2",
+    "--branch",
+    "--show-stash",
+    "--untracked-files=normal",
+];
+// First line is HEAD's committer timestamp (`%ct`), second its subject (`%s`).
+const LOG_ARGS: [&str; 3] = ["log", "-1", "--pretty=format:%ct%n%s"];
+
+/// `# branch.oid <sha>` from `status --porcelain=v2 --branch` output;
+/// `None` for a repo with no commits yet (`(initial)`).
+fn head_oid_of(status_output: &str) -> Option<String> {
+    status_output
+        .lines()
+        .find_map(|line| line.strip_prefix("# branch.oid "))
+        .filter(|oid| *oid != "(initial)")
+        .map(ToString::to_string)
+}
+
+/// HEAD's committer timestamp and subject from `LOG_ARGS` output. Absent on
+/// a repo with no commits yet.
+fn parse_log(output: &Result<crate::git::GitOutput>) -> (Option<u64>, String) {
+    match output {
+        Ok(o) => {
+            let mut lines = o.stdout.lines();
+            let timestamp = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
+            let subject = lines.next().unwrap_or_default().trim().to_string();
+            (timestamp, subject)
+        }
+        Err(_) => (None, String::new()),
+    }
 }
 
 impl RepositorySnapshot {
     pub async fn load(runner: &GitRunner, dir: &Path) -> Result<Self> {
+        Self::load_inner(runner, dir, None).await
+    }
+
+    /// Re-read this repository. The commit's date and subject are carried
+    /// over without a `git log` call while HEAD is still the same commit —
+    /// which is nearly always the case for the periodic refresh, so this is
+    /// one git process per repo instead of two.
+    pub async fn refresh(&self, runner: &GitRunner) -> Result<Self> {
+        Self::load_inner(runner, &self.path, Some(self)).await
+    }
+
+    async fn load_inner(runner: &GitRunner, dir: &Path, previous: Option<&Self>) -> Result<Self> {
         if !dir.join(".git").exists() {
             return Err(AppError::NotRepository(dir.to_path_buf()));
         }
 
-        let (status_result, log_result) = tokio::join!(
-            runner.run_readonly(
-                dir,
-                [
-                    "status",
-                    "--porcelain=v2",
-                    "--branch",
-                    "--show-stash",
-                    "--untracked-files=normal",
-                ]
-            ),
-            runner.run_readonly(dir, ["log", "-1", "--pretty=format:%ct%n%s"]),
-        );
-        let output = status_result?;
-        // First line is the HEAD commit's author-local timestamp (`%ct`),
-        // second is the subject (`%s`). Absent on a repo with no commits yet
-        // — `commit_timestamp` then falls back to the directory mtime below.
-        let (commit_timestamp, commit_subject) = match log_result {
-            Ok(o) => {
-                let mut lines = o.stdout.lines();
-                let ts = lines.next().and_then(|s| s.trim().parse::<u64>().ok());
-                let subject = lines.next().unwrap_or_default().trim().to_string();
-                (ts, subject)
-            }
-            Err(_) => (None, String::new()),
+        // With nothing to reuse, ask for the commit info concurrently with
+        // the status; otherwise status goes first so the log can be skipped.
+        let (output, early_log) = if previous.is_none() {
+            let (status, log) = tokio::join!(
+                runner.run_readonly(dir, STATUS_ARGS),
+                runner.run_readonly(dir, LOG_ARGS),
+            );
+            (status?, Some(log))
+        } else {
+            (runner.run_readonly(dir, STATUS_ARGS).await?, None)
+        };
+
+        let head_oid = head_oid_of(&output.stdout);
+        let reusable = previous.filter(|prev| head_oid.is_some() && prev.head_oid == head_oid);
+        // `commit_time` is `None` for a repo with no commits yet — the
+        // directory mtime stands in below.
+        let (commit_time, commit_subject) = if let Some(prev) = reusable {
+            (prev.last_modified, prev.commit_subject.clone())
+        } else {
+            let log = match early_log {
+                Some(log) => log,
+                None => runner.run_readonly(dir, LOG_ARGS).await,
+            };
+            let (timestamp, subject) = parse_log(&log);
+            (
+                timestamp.map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
+                subject,
+            )
         };
 
         let mut branch = BranchStatus::default();
@@ -123,9 +176,7 @@ impl RepositorySnapshot {
         // artifact or a stray touched file must not bump a repo to the top
         // of the "recently modified" sort. Repos with no commits yet still
         // fall back to the directory mtime.
-        let last_modified = commit_timestamp
-            .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
-            .or_else(|| metadata.modified().ok());
+        let last_modified = commit_time.or_else(|| metadata.modified().ok());
 
         Ok(Self {
             path: dir.to_path_buf(),
@@ -136,6 +187,7 @@ impl RepositorySnapshot {
             last_modified,
             commit_subject,
             stash_count,
+            head_oid,
         })
     }
 }
@@ -373,6 +425,67 @@ mod tests {
             delta < Duration::from_secs(5),
             "last_modified must track the commit's committer date, not the \
              directory mtime (delta = {delta:?})"
+        );
+    }
+
+    fn commands_logged(trace: &Path, subcommand: &str) -> usize {
+        fs::read_to_string(trace)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.contains(&format!("cmd=git {subcommand}")))
+            .count()
+    }
+
+    /// The periodic refresh used to spawn `git log -1` for every repo every
+    /// time, though the commit it reports only changes when HEAD moves.
+    #[tokio::test]
+    async fn refresh_skips_git_log_while_head_is_unchanged() {
+        let repo = init_repo();
+        let trace_dir = tempfile::tempdir().unwrap();
+        let trace = trace_dir.path().join("trace.log");
+        let runner = GitRunner::with_trace(Duration::from_secs(30), Some(trace.clone()));
+
+        let first = RepositorySnapshot::load(&runner, repo.path())
+            .await
+            .unwrap();
+        assert_eq!(commands_logged(&trace, "log"), 1);
+
+        let second = first.refresh(&runner).await.unwrap();
+        assert_eq!(
+            commands_logged(&trace, "log"),
+            1,
+            "HEAD unchanged: no new log"
+        );
+        assert_eq!(commands_logged(&trace, "status"), 2);
+        assert_eq!(second.commit_subject, "initial");
+        assert_eq!(second.last_modified, first.last_modified);
+
+        // A new commit moves HEAD, so the commit info must be re-read.
+        fs::write(repo.path().join("tracked.txt"), "changed\n").unwrap();
+        git(repo.path(), ["commit", "-am", "second commit"]);
+        let third = second.refresh(&runner).await.unwrap();
+        assert_eq!(commands_logged(&trace, "log"), 2);
+        assert_eq!(third.commit_subject, "second commit");
+        assert_ne!(third.head_oid, first.head_oid);
+    }
+
+    #[tokio::test]
+    async fn refresh_of_a_repo_without_commits_still_works() {
+        let repo = tempfile::tempdir().unwrap();
+        git(repo.path(), ["init", "-b", "main"]);
+        let runner = GitRunner::default();
+
+        let first = RepositorySnapshot::load(&runner, repo.path())
+            .await
+            .unwrap();
+        let second = first.refresh(&runner).await.unwrap();
+
+        assert_eq!(first.head_oid, None);
+        assert_eq!(second.head_oid, None);
+        assert_eq!(second.commit_subject, "");
+        assert!(
+            second.last_modified.is_some(),
+            "falls back to directory mtime"
         );
     }
 

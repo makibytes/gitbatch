@@ -2,7 +2,7 @@
 name = "gitbatch"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.89"
 description = "Keyboard-driven TUI for batch git operations across many repositories"
 readme = "README.md"
 keywords = ["git", "tui", "terminal", "batch", "repositories"]
@@ -16,14 +16,11 @@ crossterm = "0.29.0"
 directories = "6.0.0"
 futures = "0.3.34"
 ratatui = "0.30.2"
-regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }
-# NOTE: serde_yaml is archived/unmaintained upstream (deprecated since March
-# 2024). It works fine for the small config file here. Checked again 2026-09:
-# the two forks (serde_norway 0.9.42, last published Dec 2024; serde_yaml_ng
-# 0.10.0, last published May 2024) are both stale too, so there's no clearly
-# maintained alternative to move to yet. Revisit if that changes.
-serde_yaml = "0.9.34"
+# Replaces serde_yaml, which is archived upstream (deprecated since March 2024).
+# serde-saphyr is an actively maintained pure-Rust YAML serde backend (2.x
+# stable since Oct 2026) with the same `from_str`/`to_string` surface.
+serde-saphyr = { version = "2.2.0", default-features = false, features = ["deserialize"] }
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 # Already pulled in transitively by ratatui (which uses it for the same
@@ -37,3 +34,16 @@ tempfile = "3.27.0"
 [profile.release]
 strip = true
 lto = "thin"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+# Beyond clippy's defaults — each of these caught real clutter in this code
+# base (CI runs clippy with -D warnings, so they stay clean):
+unused_async = "warn"                         # `async fn` that never awaits
+unnecessary_wraps = "warn"                    # `Result`/`Option` that is always `Ok`/`Some`
+needless_pass_by_value = "warn"               # owned argument that is only read
+redundant_closure_for_method_calls = "warn"   # `|x| x.method()` -> `Type::method`
+wildcard_imports = "warn"                     # keeps `use super::*` out of non-test code
+manual_let_else = "warn"
