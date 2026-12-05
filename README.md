@@ -12,7 +12,7 @@ Download the latest release artifact from the [GitHub Releases page](https://git
 
 Release artifacts include binaries for `linux` (amd64/arm64, fully static), `darwin` (amd64/arm64), and `windows` (amd64).
 
-> **Windows:** the Windows binary is released, but gitbatch has not been verified on Windows (CI has a non-blocking Windows job that has not been run yet). The in-app credentials dialog hands git a small POSIX shell script (`GIT_ASKPASS`), so it can only work where git can run `sh` scripts (Git for Windows bundles one); if it doesn't, configure a credential helper instead.
+> **Windows:** the Windows binary is released, and CI builds it and runs the test suite on Windows (a non-blocking job, green so far). The TUI itself has not been tried interactively on Windows, though. The in-app credentials dialog hands git a small POSIX shell script (`GIT_ASKPASS`), so it can only work where git can run `sh` scripts (Git for Windows bundles one); if it doesn't, configure a credential helper instead.
 
 Example (macOS/Linux):
 ```bash

@@ -18,8 +18,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         include:
-          # Releases ship a Windows binary, but this job has never run there:
-          # advisory until it is known to be green (flip `experimental` off).
+          # Releases ship a Windows binary. This job builds it and runs the tests
+          # (green since its first fix, 8e542d4) but stays advisory; remove
+          # `experimental` to make it blocking.
           - os: windows-latest
             experimental: true
     runs-on: ${{ matrix.os }}
