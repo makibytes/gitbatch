@@ -85,6 +85,8 @@ pub(super) enum Action {
     Commit,
     /// New branch — or new worktree, in worktree mode.
     NewBranch,
+    /// `T`: tag HEAD in every selected repo (lazygit's key for tags).
+    NewTag,
     SetUpstream,
     ResetToUpstream,
     StashPush,
@@ -132,6 +134,7 @@ pub(super) fn action_for(code: KeyCode, mods: KeyModifiers, worktree_mode: bool)
         KeyCode::Char('P') => Action::Push,
         KeyCode::Char('c') => Action::Commit,
         KeyCode::Char('n') => Action::NewBranch,
+        KeyCode::Char('T') => Action::NewTag,
         KeyCode::Char('u') => Action::SetUpstream,
         KeyCode::Char('U') => Action::ResetToUpstream,
         // Stash keys are lazygit's: `s` stash, `g` pop, `d` drop.
@@ -281,6 +284,7 @@ mod tests {
             (KeyCode::Char('P'), Action::Push),
             (KeyCode::Char('c'), Action::Commit),
             (KeyCode::Char('n'), Action::NewBranch),
+            (KeyCode::Char('T'), Action::NewTag),
             (KeyCode::Char('u'), Action::SetUpstream),
             (KeyCode::Char('U'), Action::ResetToUpstream),
             (KeyCode::Char('s'), Action::StashPush),

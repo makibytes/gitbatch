@@ -4,7 +4,7 @@
 //! methods in `tui/mod.rs` purely for file size; as a child module it
 //! sees `App`'s private fields exactly as a method defined in `mod.rs` would.
 
-use std::{io, path::PathBuf, process::Command};
+use std::{collections::HashSet, io, path::PathBuf, process::Command};
 
 use crossterm::{
     event::{DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyModifiers},
@@ -19,13 +19,14 @@ use super::{
         help_action_for, is_text_input, panel_action_for,
     },
     state::{
-        AuthPromptState, BgEvent, CommitField, ConfirmAction, ConfirmPromptState, CredentialField,
-        FailKind, ListView, LocalAction, PanelKind, PromptKind, PromptState, RepoOpState,
+        AuthPromptState, BgEvent, ConfirmAction, ConfirmPromptState, CredentialField, FailKind,
+        FollowUp, ListView, LocalAction, PanelKind, PromptField, PromptKind, PromptState,
+        RepoOpState,
     },
     tasks::{guarded, internal_error, load_panel_content},
     text::{
         next_char_boundary, parse_branch_name, prev_char_boundary, remote_short_ref,
-        validate_branch_name, word_back_start,
+        validate_ref_name, word_back_start,
     },
     theme::PAGE_JUMP,
     worktree::{WorktreeOp, default_worktree_path, run_worktree_op},
@@ -86,6 +87,10 @@ impl App {
                 (LocalAction::Commit(full_msg), self.target_paths_dirty())
             }
             PromptKind::Branch => (LocalAction::CreateBranch(input), self.target_paths()),
+            PromptKind::Tag => (
+                LocalAction::new_tag(&input, &prompt.description, prompt.lightweight),
+                self.target_paths(),
+            ),
             PromptKind::Stash => {
                 let msg = if input.is_empty() { None } else { Some(input) };
                 (LocalAction::StashPush(msg), self.target_paths_dirty())
@@ -150,9 +155,7 @@ impl App {
         }
 
         // Fan out as background tasks.
-        for path in paths {
-            self.spawn_local_op(path, action.clone());
-        }
+        self.spawn_local_ops(paths, &action);
         self.panel = None;
     }
 
@@ -283,7 +286,24 @@ impl App {
     }
 
     /// Run the same local action in every repo of `paths`.
+    ///
+    /// For an action with a usual next step (see `LocalAction::follow_up_mode`)
+    /// this also arms the follow-up that `advance_follow_up` carries out once
+    /// every repo has reported back. A newer batch replaces an unfinished one;
+    /// an action without a follow-up leaves a pending one alone.
     pub(super) fn spawn_local_ops(&mut self, paths: Vec<PathBuf>, action: &LocalAction) {
+        if let Some(mode) = action.follow_up_mode() {
+            self.follow_up = Some(FollowUp {
+                action: action.clone(),
+                mode,
+                mode_at_start: self.mode,
+                pending: paths.iter().cloned().collect(),
+                succeeded: HashSet::new(),
+                failed: 0,
+                // Measured now: the repos turn `Working` below.
+                reselect: self.queued_count() > 0,
+            });
+        }
         for path in paths {
             self.spawn_local_op(path, action.clone());
         }
@@ -481,6 +501,15 @@ impl App {
                 };
                 self.show_prompt(kind);
             }
+            Action::NewTag => {
+                // Tags are made in the repos of the list; with the worktree
+                // table on screen the target would be a row you can't see.
+                if self.worktree_mode {
+                    self.set_notice("Tags apply to the repo list, not worktrees");
+                } else {
+                    self.show_prompt(PromptKind::Tag);
+                }
+            }
             Action::SetUpstream => {
                 self.show_prompt_prefilled(PromptKind::SetUpstream, "origin".into());
             }
@@ -589,7 +618,8 @@ impl App {
             cursor: 0,
             error: None,
             description: String::new(),
-            commit_field: CommitField::Subject,
+            field: PromptField::Subject,
+            lightweight: false,
         });
     }
 
@@ -605,30 +635,29 @@ impl App {
         let Some(ref mut prompt) = self.prompt else {
             return;
         };
-        let is_commit = prompt.kind == PromptKind::Commit;
-        // The multi-line commit description stays append-only; cursor editing
-        // applies to the single-line input field.
-        let in_desc = is_commit && prompt.commit_field == CommitField::Description;
+        // The multi-line description stays append-only; cursor editing
+        // applies to the single-line input field. `field` is only ever
+        // something other than `Subject` in prompts that have a description.
+        let in_desc = prompt.field == PromptField::Description;
+        let on_checkbox = prompt.field == PromptField::Lightweight;
+        let editing_input = !in_desc && !on_checkbox;
 
         match code {
             KeyCode::Esc => {
                 self.prompt = None;
             }
-            KeyCode::Tab if is_commit => {
-                prompt.commit_field = match prompt.commit_field {
-                    CommitField::Subject => CommitField::Description,
-                    CommitField::Description => CommitField::Subject,
-                };
+            KeyCode::Tab if prompt.kind.has_description() => {
+                prompt.field = prompt.next_field();
             }
-            KeyCode::Left if !in_desc => {
+            KeyCode::Left if editing_input => {
                 prompt.cursor = prev_char_boundary(&prompt.input, prompt.cursor);
             }
-            KeyCode::Right if !in_desc => {
+            KeyCode::Right if editing_input => {
                 prompt.cursor = next_char_boundary(&prompt.input, prompt.cursor);
             }
-            KeyCode::Home if !in_desc => prompt.cursor = 0,
-            KeyCode::End if !in_desc => prompt.cursor = prompt.input.len(),
-            KeyCode::Delete if !in_desc => {
+            KeyCode::Home if editing_input => prompt.cursor = 0,
+            KeyCode::End if editing_input => prompt.cursor = prompt.input.len(),
+            KeyCode::Delete if editing_input => {
                 let next = next_char_boundary(&prompt.input, prompt.cursor);
                 if next > prompt.cursor {
                     prompt.input.replace_range(prompt.cursor..next, "");
@@ -638,6 +667,8 @@ impl App {
             KeyCode::Backspace => {
                 if in_desc {
                     prompt.description.pop();
+                } else if on_checkbox {
+                    // Nothing to erase in a checkbox.
                 } else if mods.intersects(KeyModifiers::ALT | KeyModifiers::CONTROL) {
                     let start = word_back_start(&prompt.input, prompt.cursor);
                     prompt.input.replace_range(start..prompt.cursor, "");
@@ -653,7 +684,7 @@ impl App {
                 }
             }
             // Many terminals send Ctrl+Backspace as Ctrl+W or Ctrl+H.
-            KeyCode::Char('w' | 'h') if mods.contains(KeyModifiers::CONTROL) && !in_desc => {
+            KeyCode::Char('w' | 'h') if mods.contains(KeyModifiers::CONTROL) && editing_input => {
                 let start = word_back_start(&prompt.input, prompt.cursor);
                 prompt.input.replace_range(start..prompt.cursor, "");
                 prompt.cursor = start;
@@ -663,10 +694,14 @@ impl App {
                 if in_desc {
                     prompt.description.push('\n');
                 } else {
-                    if matches!(prompt.kind, PromptKind::Branch | PromptKind::WorktreeBranch)
-                        && let Err(msg) = validate_branch_name(prompt.input.trim())
+                    if matches!(
+                        prompt.kind,
+                        PromptKind::Branch | PromptKind::WorktreeBranch | PromptKind::Tag
+                    ) && let Err(msg) = validate_ref_name(prompt.input.trim())
                     {
                         prompt.error = Some(msg);
+                        // The name is what needs fixing, wherever Enter came from.
+                        prompt.field = PromptField::Subject;
                         return;
                     }
                     if let Some(prompt) = self.prompt.take() {
@@ -674,10 +709,13 @@ impl App {
                     }
                 }
             }
+            KeyCode::Char(' ') if on_checkbox && is_text_input(mods) => {
+                prompt.lightweight = !prompt.lightweight;
+            }
             KeyCode::Char(ch) if is_text_input(mods) => {
                 if in_desc {
                     prompt.description.push(ch);
-                } else {
+                } else if editing_input {
                     prompt.input.insert(prompt.cursor, ch);
                     prompt.cursor += ch.len_utf8();
                     prompt.error = None;
@@ -689,15 +727,18 @@ impl App {
 
     pub(super) fn handle_paste(&mut self, text: &str) {
         if let Some(ref mut p) = self.prompt {
-            if p.kind == PromptKind::Commit && p.commit_field == CommitField::Description {
-                p.description.push_str(&text.replace('\r', ""));
-            } else {
-                // Single-line field: take the first line so an embedded
-                // newline can't submit the prompt prematurely.
-                let line = text.lines().next().unwrap_or("").replace('\r', "");
-                p.input.insert_str(p.cursor, &line);
-                p.cursor += line.len();
-                p.error = None;
+            match p.field {
+                PromptField::Description => p.description.push_str(&text.replace('\r', "")),
+                // Nothing to paste into a checkbox.
+                PromptField::Lightweight => {}
+                PromptField::Subject => {
+                    // Single-line field: take the first line so an embedded
+                    // newline can't submit the prompt prematurely.
+                    let line = text.lines().next().unwrap_or("").replace('\r', "");
+                    p.input.insert_str(p.cursor, &line);
+                    p.cursor += line.len();
+                    p.error = None;
+                }
             }
         } else if let Some(ref mut a) = self.auth_prompt {
             let line = text.lines().next().unwrap_or("").replace('\r', "");
@@ -909,7 +950,10 @@ mod tests {
 
     use super::super::{
         App,
-        state::{ConfirmAction, PanelKind, PanelState, PromptKind, RepoOpState, RepoView},
+        state::{
+            ConfirmAction, LocalAction, PanelKind, PanelState, PromptField, PromptKind,
+            RepoOpState, RepoView,
+        },
     };
     use crate::{
         git::{BranchStatus, GitRunner, RepositorySnapshot},
@@ -1403,6 +1447,271 @@ mod tests {
         assert!(app.prompt.is_none());
         press(&mut app, KeyCode::Esc); // clears the marker
         assert!(matches!(app.repos[0].state, RepoOpState::Idle));
+    }
+
+    // ── `T` new tag ───────────────────────────────────────────────────────────
+
+    fn tag_prompt(app: &App) -> &super::super::state::PromptState {
+        app.prompt.as_ref().expect("the tag prompt is open")
+    }
+
+    #[test]
+    fn capital_t_opens_the_tag_prompt() {
+        let mut app = app_with_repos(2);
+        press(&mut app, KeyCode::Char('T'));
+        assert_eq!(tag_prompt(&app).kind, PromptKind::Tag);
+        assert_eq!(tag_prompt(&app).field, PromptField::Subject);
+        assert!(!tag_prompt(&app).lightweight, "annotated by default");
+    }
+
+    #[test]
+    fn tags_are_not_made_from_the_worktree_table() {
+        let mut app = worktree_app(true);
+        press(&mut app, KeyCode::Char('T'));
+        assert!(app.prompt.is_none());
+        assert_eq!(
+            app.active_notice(),
+            Some("Tags apply to the repo list, not worktrees")
+        );
+    }
+
+    #[test]
+    fn tab_walks_name_description_and_checkbox() {
+        let mut app = app_with_repos(1);
+        press(&mut app, KeyCode::Char('T'));
+
+        for expected in [
+            PromptField::Description,
+            PromptField::Lightweight,
+            PromptField::Subject,
+        ] {
+            press(&mut app, KeyCode::Tab);
+            assert_eq!(tag_prompt(&app).field, expected);
+        }
+    }
+
+    #[test]
+    fn a_ticked_checkbox_makes_tab_skip_the_description_which_keeps_its_text() {
+        let mut app = app_with_repos(1);
+        press(&mut app, KeyCode::Char('T'));
+        press(&mut app, KeyCode::Tab); // description
+        type_text(&mut app, "notes");
+        press(&mut app, KeyCode::Tab); // checkbox
+        press(&mut app, KeyCode::Char(' '));
+        assert!(tag_prompt(&app).lightweight);
+
+        press(&mut app, KeyCode::Tab); // name
+        press(&mut app, KeyCode::Tab); // checkbox again — description skipped
+        assert_eq!(tag_prompt(&app).field, PromptField::Lightweight);
+        assert_eq!(tag_prompt(&app).description, "notes");
+
+        press(&mut app, KeyCode::Char(' '));
+        assert!(!tag_prompt(&app).lightweight, "space unticks it again");
+    }
+
+    #[test]
+    fn space_is_text_in_the_fields_and_a_toggle_only_on_the_checkbox() {
+        let mut app = app_with_repos(1);
+        press(&mut app, KeyCode::Char('T'));
+        type_text(&mut app, "a b");
+        assert_eq!(tag_prompt(&app).input, "a b");
+        assert!(!tag_prompt(&app).lightweight);
+
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "x y");
+        assert_eq!(tag_prompt(&app).description, "x y");
+        assert!(!tag_prompt(&app).lightweight);
+
+        // On the checkbox, typing and editing keys change nothing.
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "zq");
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(tag_prompt(&app).input, "a b");
+        assert_eq!(tag_prompt(&app).description, "x y");
+    }
+
+    #[test]
+    fn pasting_into_the_checkbox_does_nothing() {
+        let mut app = app_with_repos(1);
+        press(&mut app, KeyCode::Char('T'));
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab);
+        app.handle_paste("v1.0");
+        assert!(tag_prompt(&app).input.is_empty());
+        assert!(tag_prompt(&app).description.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_tag_name_is_refused_and_the_cursor_goes_back_to_it() {
+        let mut app = app_with_repos(1);
+        press(&mut app, KeyCode::Char('T'));
+        type_text(&mut app, "v 1");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Tab); // on the checkbox, where Enter submits
+
+        press(&mut app, KeyCode::Enter);
+
+        let prompt = tag_prompt(&app);
+        assert_eq!(prompt.error, Some("name contains invalid characters"));
+        assert_eq!(prompt.field, PromptField::Subject);
+        assert!(matches!(app.repos[0].state, RepoOpState::Idle));
+
+        // An empty name is refused too, instead of silently closing.
+        let mut app = app_with_repos(1);
+        press(&mut app, KeyCode::Char('T'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(tag_prompt(&app).error, Some("name is empty"));
+    }
+
+    fn select_all_repos(app: &mut App) {
+        for index in 0..app.repos.len() {
+            app.repo_list.cursor = index;
+            app.toggle_queue();
+        }
+        app.repo_list.cursor = 0;
+    }
+
+    #[tokio::test]
+    async fn an_annotated_tag_is_made_in_every_selected_repo_and_arms_a_push_follow_up() {
+        let mut app = app_with_repos(3);
+        select_all_repos(&mut app);
+
+        press(&mut app, KeyCode::Char('T'));
+        type_text(&mut app, "v1.0");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "First release");
+        // Enter in the description is a newline: submit from the checkbox.
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.prompt.is_none());
+        assert!(
+            app.repos
+                .iter()
+                .all(|r| matches!(r.state, RepoOpState::Working))
+        );
+        let follow_up = app.follow_up.as_ref().expect("a follow-up is armed");
+        assert_eq!(follow_up.mode, Mode::Push);
+        assert_eq!(follow_up.pending.len(), 3);
+        assert!(follow_up.reselect);
+        assert_eq!(
+            follow_up.action,
+            LocalAction::CreateTag {
+                name: "v1.0".into(),
+                message: Some("First release".into())
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_description_uses_the_tag_name_as_its_message() {
+        let mut app = app_with_repos(1);
+        press(&mut app, KeyCode::Char('T'));
+        type_text(&mut app, "v1.0");
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(
+            app.follow_up.as_ref().map(|f| &f.action),
+            Some(&LocalAction::CreateTag {
+                name: "v1.0".into(),
+                message: Some("v1.0".into())
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lightweight_tag_is_made_without_a_message_and_arms_no_follow_up() {
+        let mut app = app_with_repos(2);
+        select_all_repos(&mut app);
+
+        press(&mut app, KeyCode::Char('T'));
+        type_text(&mut app, "scratch");
+        press(&mut app, KeyCode::Tab);
+        type_text(&mut app, "ignored text");
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Enter);
+
+        assert!(app.prompt.is_none());
+        assert!(
+            app.repos
+                .iter()
+                .all(|r| matches!(r.state, RepoOpState::Working)),
+            "the tag is still made in every selected repo"
+        );
+        assert!(app.follow_up.is_none());
+    }
+
+    #[tokio::test]
+    async fn without_a_selection_only_the_repo_under_the_cursor_is_tagged() {
+        let mut app = app_with_repos(3);
+        app.repo_list.cursor = 1;
+
+        press(&mut app, KeyCode::Char('T'));
+        type_text(&mut app, "v1.0");
+        press(&mut app, KeyCode::Enter);
+
+        let working: Vec<usize> = (0..3)
+            .filter(|&i| matches!(app.repos[i].state, RepoOpState::Working))
+            .collect();
+        assert_eq!(working, [1]);
+        assert!(!app.follow_up.as_ref().unwrap().reselect);
+    }
+
+    #[tokio::test]
+    async fn committing_arms_a_push_follow_up() {
+        let mut app = app_with_repos(2);
+        for repo in &mut app.repos {
+            repo.snapshot.dirty = true;
+        }
+        select_all_repos(&mut app);
+
+        press(&mut app, KeyCode::Char('c'));
+        type_text(&mut app, "message");
+        press(&mut app, KeyCode::Enter);
+
+        let follow_up = app.follow_up.as_ref().expect("a follow-up is armed");
+        assert_eq!(follow_up.mode, Mode::Push);
+        assert_eq!(follow_up.pending.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_new_branch_arms_a_push_follow_up() {
+        let mut app = app_with_repos(2);
+        select_all_repos(&mut app);
+
+        press(&mut app, KeyCode::Char('n'));
+        type_text(&mut app, "feature/x");
+        press(&mut app, KeyCode::Enter);
+
+        assert_eq!(app.follow_up.as_ref().map(|f| f.mode), Some(Mode::Push));
+    }
+
+    #[tokio::test]
+    async fn switching_branches_in_several_repos_arms_a_pull_follow_up() {
+        let mut app = app_with_repos(2);
+        select_all_repos(&mut app);
+        branch_panel(&mut app, &["  topic abc msg"]);
+
+        press(&mut app, KeyCode::Char('c'));
+
+        let follow_up = app.follow_up.as_ref().expect("a follow-up is armed");
+        assert_eq!(follow_up.mode, Mode::Pull);
+        assert_eq!(follow_up.action, LocalAction::Checkout("topic".into()));
+    }
+
+    #[tokio::test]
+    async fn actions_without_a_next_step_leave_a_running_follow_up_alone() {
+        let mut app = app_with_repos(2);
+        select_all_repos(&mut app);
+        press(&mut app, KeyCode::Char('T'));
+        type_text(&mut app, "v1.0");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.follow_up.is_some());
+
+        app.spawn_local_ops(vec![PathBuf::from("repo-00")], &LocalAction::StashPop);
+
+        assert!(app.follow_up.is_some(), "a stash pop is not a batch end");
     }
 
     // ── `/` filter ────────────────────────────────────────────────────────────

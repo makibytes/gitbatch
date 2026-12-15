@@ -12,14 +12,21 @@ use crate::{
     Result,
     error::ErrorClass,
     git::{BranchStatus, RemoteAction, RepositorySnapshot},
+    mode::Mode,
 };
 
 // ── Local (non-remote) action types ──────────────────────────────────────────
 
-#[derive(Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LocalAction {
     Commit(String),
     CreateBranch(String),
+    /// Tag HEAD. `message: Some` makes an annotated tag (the kind that
+    /// `push --follow-tags` shares), `None` a lightweight, local-only one.
+    CreateTag {
+        name: String,
+        message: Option<String>,
+    },
     Checkout(String),
     CheckoutRemote(String),
     DeleteBranch(String),
@@ -28,15 +35,40 @@ pub(super) enum LocalAction {
     StashPush(Option<String>),
     StashPop,
     StashDrop,
-    ResetUpstream { hard: bool },
-    SetUpstream { remote: String, branch: String },
+    ResetUpstream {
+        hard: bool,
+    },
+    SetUpstream {
+        remote: String,
+        branch: String,
+    },
 }
 
 impl LocalAction {
+    /// The action a submitted tag prompt runs: annotated unless
+    /// "lightweight" is checked (which ignores the description, whatever it
+    /// holds), with the name standing in for an empty description — an
+    /// annotated tag needs a message, and the name is the honest default.
+    pub(super) fn new_tag(name: &str, description: &str, lightweight: bool) -> Self {
+        let message = (!lightweight).then(|| {
+            let description = description.trim();
+            if description.is_empty() {
+                name.to_string()
+            } else {
+                description.to_string()
+            }
+        });
+        Self::CreateTag {
+            name: name.to_string(),
+            message,
+        }
+    }
+
     pub(super) fn label(&self) -> &'static str {
         match self {
             Self::Commit(_) => "commit",
             Self::CreateBranch(_) => "new branch",
+            Self::CreateTag { .. } => "tag",
             Self::Checkout(_) => "checkout",
             Self::CheckoutRemote(_) => "checkout remote",
             Self::DeleteBranch(_) => "delete branch",
@@ -48,6 +80,34 @@ impl LocalAction {
             Self::ResetUpstream { hard: true } => "hard reset",
             Self::ResetUpstream { hard: false } => "reset to upstream",
             Self::SetUpstream { .. } => "set upstream",
+        }
+    }
+
+    /// The mode that usually comes next once this action has succeeded in a
+    /// batch — `None` when there is no obvious next step. This is the one
+    /// place that knows the workflow: publish what was just created
+    /// (commit, branch, annotated tag), update after switching branches. A
+    /// lightweight tag is local by convention and is never pushed.
+    pub(super) fn follow_up_mode(&self) -> Option<Mode> {
+        match self {
+            Self::Commit(_)
+            | Self::CreateBranch(_)
+            | Self::CreateTag {
+                message: Some(_), ..
+            } => Some(Mode::Push),
+            Self::Checkout(_) | Self::CheckoutRemote(_) => Some(Mode::Pull),
+            _ => None,
+        }
+    }
+
+    /// What the follow-up notice calls this action ("Tagged v1.2").
+    pub(super) fn follow_up_summary(&self) -> String {
+        match self {
+            Self::Commit(_) => "Committed".into(),
+            Self::CreateBranch(name) => format!("Created branch {name}"),
+            Self::CreateTag { name, .. } => format!("Tagged {name}"),
+            Self::Checkout(name) | Self::CheckoutRemote(name) => format!("Switched to {name}"),
+            other => other.label().to_string(),
         }
     }
 }
@@ -71,7 +131,7 @@ pub(super) enum BgEvent {
     /// Result of a spawned local (non-remote) git operation.
     LocalResult {
         path: PathBuf,
-        label: &'static str,
+        action: LocalAction,
         result: crate::Result<String>,
         snapshot: Option<RepositorySnapshot>,
     },
@@ -292,6 +352,10 @@ pub(super) struct RepoView {
     /// operation finished, so applying it would put stale ahead/behind and
     /// dirty state back over the fresh result.
     pub(super) version: u32,
+    /// Annotated tags created here this session that no push has carried to
+    /// the remote yet. Not read from git: tags made before gitbatch started
+    /// (or elsewhere) are not tracked, which keeps `push` free of surprises.
+    pub(super) unpushed_tags: Vec<String>,
 }
 
 /// The selected row and the first visible row of a scrolling table.
@@ -345,6 +409,7 @@ impl RepoView {
             fetch_error: None,
             hidden: false,
             version: 0,
+            unpushed_tags: Vec::new(),
         }
     }
 
@@ -509,6 +574,7 @@ impl PanelState {
 pub(super) enum PromptKind {
     Commit,
     Branch,
+    Tag,
     Stash,
     WorktreeBranch,
     CheckoutBranch,
@@ -524,6 +590,7 @@ impl PromptKind {
         match self {
             Self::Commit => "Summary",
             Self::Branch => "New branch name",
+            Self::Tag => "Tag name",
             Self::Stash => "Stash message (optional)",
             Self::WorktreeBranch => "Branch (new or existing)",
             Self::CheckoutBranch => "Checkout branch",
@@ -540,6 +607,7 @@ impl PromptKind {
             // `commit_all` runs `git add -A`: say so before it happens.
             Self::Commit => "Commit all (incl. untracked)",
             Self::Branch => "New Branch",
+            Self::Tag => "New Tag",
             Self::WorktreeBranch => "New Worktree",
             Self::Stash => "Stash",
             Self::CheckoutBranch | Self::CheckoutRemoteBranch => "Checkout",
@@ -549,12 +617,21 @@ impl PromptKind {
             Self::SetUpstream => "Set Upstream",
         }
     }
+
+    /// Whether the prompt has a multi-line description below the first line.
+    pub(super) fn has_description(self) -> bool {
+        matches!(self, Self::Commit | Self::Tag)
+    }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum CommitField {
+/// The field of a two-part prompt that has the keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromptField {
+    /// The single-line input: commit summary, tag name.
     Subject,
     Description,
+    /// The "lightweight tag" checkbox (tag prompt only).
+    Lightweight,
 }
 
 pub(super) struct PromptState {
@@ -564,11 +641,29 @@ pub(super) struct PromptState {
     pub(super) cursor: usize,
     /// Validation error shown under the input; cleared on the next edit.
     pub(super) error: Option<&'static str>,
-    /// Commit description (body). Only used when kind == Commit. Append-only —
-    /// cursor editing applies to the single-line `input` field only.
+    /// Commit message body / tag message. Only used by prompts with a
+    /// description (`PromptKind::has_description`). Append-only — cursor
+    /// editing applies to the single-line `input` field only.
     pub(super) description: String,
-    /// Which field is active in the commit prompt.
-    pub(super) commit_field: CommitField,
+    /// Which field is active in a prompt with a description.
+    pub(super) field: PromptField,
+    /// "Lightweight tag" checkbox (tag prompt). While set, the description is
+    /// ignored — it keeps its text, so unchecking brings it back.
+    pub(super) lightweight: bool,
+}
+
+impl PromptState {
+    /// The field `Tab` moves to. A commit has summary and description; a tag
+    /// adds the "lightweight" checkbox, and a lightweight tag has no
+    /// description to fill in, so `Tab` skips it.
+    pub(super) fn next_field(&self) -> PromptField {
+        match (self.field, self.kind) {
+            (PromptField::Subject, _) if self.lightweight => PromptField::Lightweight,
+            (PromptField::Subject, _) => PromptField::Description,
+            (PromptField::Description, PromptKind::Tag) => PromptField::Lightweight,
+            (PromptField::Description | PromptField::Lightweight, _) => PromptField::Subject,
+        }
+    }
 }
 
 // ── Auth / force prompts ──────────────────────────────────────────────────────
@@ -635,6 +730,29 @@ pub(super) struct ConfirmPromptState {
     /// Red warning line describing the irreversible consequence.
     pub(super) warning: String,
     pub(super) action: ConfirmAction,
+}
+
+// ── Follow-up after a batch ───────────────────────────────────────────────────
+
+/// What happens once every repo of a local batch (tag, commit, new branch,
+/// checkout) has reported back: the repos that succeeded are selected again
+/// and the mode moves to the usual next step, so `Enter` carries on.
+pub(super) struct FollowUp {
+    /// The batch's action. A result only counts toward the batch when it is
+    /// for this same action — an unrelated operation finishing on one of the
+    /// repos meanwhile (a stash pop, say) must not be mistaken for it.
+    pub(super) action: LocalAction,
+    pub(super) mode: Mode,
+    /// The mode when the batch started; a different one by the time it ends
+    /// means the user chose their own, which is left alone.
+    pub(super) mode_at_start: Mode,
+    /// Repos that haven't reported back yet.
+    pub(super) pending: HashSet<PathBuf>,
+    pub(super) succeeded: HashSet<PathBuf>,
+    pub(super) failed: usize,
+    /// Whether the batch came from a selection (as opposed to the one repo
+    /// under the cursor): only then is a selection restored.
+    pub(super) reselect: bool,
 }
 
 // ── Sort ──────────────────────────────────────────────────────────────────────
@@ -753,5 +871,110 @@ mod list_view_tests {
         let mut list = at(5, 0);
         list.scroll_into_view(10, 0);
         assert!(list.offset <= 10);
+    }
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::{LocalAction, PromptField, PromptKind, PromptState};
+    use crate::mode::Mode;
+
+    fn tag(name: &str, description: &str, lightweight: bool) -> LocalAction {
+        LocalAction::new_tag(name, description, lightweight)
+    }
+
+    #[test]
+    fn a_tag_is_annotated_and_an_empty_description_falls_back_to_its_name() {
+        assert_eq!(
+            tag("v1.0", "", false),
+            LocalAction::CreateTag {
+                name: "v1.0".into(),
+                message: Some("v1.0".into())
+            }
+        );
+        assert_eq!(
+            tag("v1.0", "  \n ", false),
+            tag("v1.0", "", false),
+            "a blank description is an empty one"
+        );
+    }
+
+    #[test]
+    fn a_description_becomes_the_tag_message() {
+        assert_eq!(
+            tag("v1.0", " First release\n\nwith notes \n", false),
+            LocalAction::CreateTag {
+                name: "v1.0".into(),
+                message: Some("First release\n\nwith notes".into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_lightweight_tag_has_no_message_even_when_a_description_was_typed() {
+        assert_eq!(
+            tag("scratch", "typed before the box was ticked", true),
+            LocalAction::CreateTag {
+                name: "scratch".into(),
+                message: None
+            }
+        );
+    }
+
+    #[test]
+    fn only_work_worth_publishing_or_updating_has_a_follow_up_mode() {
+        let commit = LocalAction::Commit("m".into());
+        let branch = LocalAction::CreateBranch("topic".into());
+        let checkout = LocalAction::Checkout("main".into());
+        let remote_checkout = LocalAction::CheckoutRemote("origin/topic".into());
+        assert_eq!(commit.follow_up_mode(), Some(Mode::Push));
+        assert_eq!(branch.follow_up_mode(), Some(Mode::Push));
+        assert_eq!(tag("v1", "", false).follow_up_mode(), Some(Mode::Push));
+        assert_eq!(checkout.follow_up_mode(), Some(Mode::Pull));
+        assert_eq!(remote_checkout.follow_up_mode(), Some(Mode::Pull));
+
+        // Lightweight tags are never pushed, so nothing follows them.
+        assert_eq!(tag("v1", "", true).follow_up_mode(), None);
+        for action in [
+            LocalAction::StashPush(None),
+            LocalAction::StashPop,
+            LocalAction::StashDrop,
+            LocalAction::DeleteBranch("x".into()),
+            LocalAction::ResetUpstream { hard: false },
+            LocalAction::SetUpstream {
+                remote: "origin".into(),
+                branch: "main".into(),
+            },
+        ] {
+            assert_eq!(action.follow_up_mode(), None, "{action:?}");
+        }
+    }
+
+    fn prompt(kind: PromptKind, field: PromptField, lightweight: bool) -> PromptState {
+        PromptState {
+            kind,
+            input: String::new(),
+            cursor: 0,
+            error: None,
+            description: String::new(),
+            field,
+            lightweight,
+        }
+    }
+
+    #[test]
+    fn tab_cycles_commit_fields_and_skips_the_description_of_a_lightweight_tag() {
+        use PromptField::{Description, Lightweight, Subject};
+        let next = |kind, field, lightweight| prompt(kind, field, lightweight).next_field();
+
+        assert_eq!(next(PromptKind::Commit, Subject, false), Description);
+        assert_eq!(next(PromptKind::Commit, Description, false), Subject);
+
+        assert_eq!(next(PromptKind::Tag, Subject, false), Description);
+        assert_eq!(next(PromptKind::Tag, Description, false), Lightweight);
+        assert_eq!(next(PromptKind::Tag, Lightweight, false), Subject);
+
+        assert_eq!(next(PromptKind::Tag, Subject, true), Lightweight);
+        assert_eq!(next(PromptKind::Tag, Lightweight, true), Subject);
     }
 }

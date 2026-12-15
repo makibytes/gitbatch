@@ -58,7 +58,7 @@ Quick mode exits with a non-zero status if at least one repository operation fai
 
 ### Key bindings
 
-Where gitbatch does the same thing as [lazygit](https://github.com/jesseduffield/lazygit), it uses lazygit's key (`<` `>` `,` `.` `/` `s` `g` `d`, Shift+arrows). Where the function differs, gitbatch keeps its own. The keys are fixed, not configurable.
+Where gitbatch does the same thing as [lazygit](https://github.com/jesseduffield/lazygit), it uses lazygit's key (`<` `>` `,` `.` `/` `s` `g` `d` `T`, Shift+arrows). Where the function differs, gitbatch keeps its own. The keys are fixed, not configurable.
 
 | Key | Action |
 | --- | --- |
@@ -81,6 +81,7 @@ Where gitbatch does the same thing as [lazygit](https://github.com/jesseduffield
 | `v` | Commit log panel |
 | `c` | Commit prompt |
 | `n` | New branch prompt (also inside the branches panel), or new worktree branch in worktree mode |
+| `T` | Tag prompt: create the same tag in every selected repo — annotated by default, or tick *lightweight tag* for a local-only one (see [Tags](#tags)) |
 | `u` | Set upstream tracking branch (e.g. `origin` or `origin/main`) |
 | `U` | Reset to upstream — confirm with `y` (mixed) or `H` (hard) |
 | `s` / `g` / `d` | Stash push / pop / drop (drop asks for confirmation) |
@@ -105,7 +106,7 @@ The `m` key cycles through git operations:
 1. **Pull (FF)** — `git pull --ff-only` — merge only if it's a fast-forward (safe default; fails visibly if branches diverged)
 2. **Merge** — `git merge @{upstream}` — create a merge commit from upstream
 3. **Rebase** — `git pull --rebase` — rebase local commits on upstream (linear history)
-4. **Push** — `git push` — push local commits to remote (with a confirmation dialog for `--force` if rejected). If the branch has no upstream yet, gitbatch pushes with `-u` so the remote branch is created and tracking is set — create a branch locally and simply push to publish it.
+4. **Push** — `git push --follow-tags` — push local commits to remote, together with the annotated tags that point at them (with a confirmation dialog for `--force` if rejected). If the branch has no upstream yet, gitbatch pushes with `-u` so the remote branch is created and tracking is set — create a branch locally and simply push to publish it.
 
 Fetch is not part of the cycle: gitbatch fetches all repositories automatically at startup. Use `f` for an on-demand fetch of the current/selected repos, or `-q -m fetch` for a headless fetch.
 
@@ -200,9 +201,30 @@ With `auto_stash: true` in the config, pull/merge/rebase on a dirty repository a
 
 Note: `a` (select-all) has its own, more conservative safety gating — a repo with incoming changes that overlap the dirty tree still isn't auto-selected; auto-stash only comes into play once you run the operation.
 
-### Cherry-pick & tag management
+### Tags
 
-Not built into gitbatch — press `Tab` to handle cherry-picks and tags interactively in lazygit.
+`T` opens a prompt for a tag name and an optional description and creates that tag in every selected repo (or just the current one when nothing is selected). gitbatch follows git's own conventions:
+
+- **Annotated** tags (the default) are for releases and are shared. The description becomes the tag message; left empty, the tag name is used as the message. `Tab` moves between the name, the description and the checkbox.
+- **Lightweight** tags are for temporary, local use. Tick the *lightweight tag* checkbox (`Tab` to it, `Space`) and the description is ignored — it keeps its text, so unticking brings it back — and a plain `git tag <name>` is made.
+
+Push mode runs `git push --follow-tags`, which sends **annotated tags only**; gitbatch never pushes lightweight tags. A repo with annotated tags that haven't been pushed shows `tag v1.2.0 to push` in the status bar. Only tags created in this gitbatch session are tracked that way. `--follow-tags` itself is broader: it sends every annotated tag the remote is missing that is reachable from the pushed branch, including ones made earlier or elsewhere — they just don't count as "something to push" on their own. Pull and fetch are unchanged (git has no "annotated tags only" fetch filter); if a push is refused because the tag already exists on the remote, gitbatch reports it and does not offer a force-push.
+
+Cherry-picks are not built into gitbatch — press `Tab` to handle them interactively in lazygit.
+
+### Follow-up modes
+
+Some actions are usually followed by the same next step, so when a batch of them has finished in every repo gitbatch keeps the repos that succeeded selected and switches to the matching mode — `Enter` then carries on:
+
+| After | Next mode |
+| --- | --- |
+| `T` annotated tag | Push |
+| `c` commit | Push |
+| `n` new branch | Push (publishes it with `-u`) |
+| checkout in the branches panel or prompt | Pull |
+| `T` lightweight tag | — (nothing changes) |
+
+Repos where the action failed keep their `✗` and drop out of the selection; if every repo failed, nothing changes. With nothing selected (the action ran on the current repo only) just the mode switches. A mode you pick yourself while the batch is still running is kept. Push to more than one repo still asks for confirmation first.
 
 ## For git power users
 
@@ -219,6 +241,8 @@ Not built into gitbatch — press `Tab` to handle cherry-picks and tags interact
 **Feature branch cleanup**: press `W` for worktree mode, `X` to prune dead worktrees, `L` to lock/unlock, then commit and `P` to push.
 
 **Staged release**: select only your staging repos with `Space`, switch to "Push" mode, `Enter`, verify results are clean — then repeat for the production repos. Test with a subset first; the best batch operation is one you can undo.
+
+**Batch release**: select the repos with `Space`/`a`, press `T`, type `v1.2.0` and `Enter` — every selected repo is tagged and gitbatch switches to push mode with the same repos still selected. `Enter`, then `y` at the confirmation, pushes the commits and the new tags.
 
 **Batch branch management**: select repos with `Space`, press `b` — the panel shows the branches **common** to all selected repos. `n` creates and checks out the same branch everywhere; later `d` on that branch deletes it everywhere (destructive variants always ask for confirmation first).
 

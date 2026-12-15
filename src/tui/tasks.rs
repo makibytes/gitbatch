@@ -224,7 +224,9 @@ impl App {
 
     /// Spawn a local (non-remote) git operation in the background.
     pub(super) fn spawn_local_op(&mut self, path: PathBuf, action: LocalAction) {
-        let label = action.label();
+        // The result event carries the action back, so the handler knows what
+        // just finished (and whether it belongs to a follow-up batch).
+        let finished = action.clone();
         if let Some(repo) = self.repo_mut(&path) {
             repo.state = RepoOpState::Working;
         }
@@ -241,6 +243,10 @@ impl App {
                             LocalAction::CreateBranch(ref name) => {
                                 runner.create_branch(&path, name).await
                             }
+                            LocalAction::CreateTag {
+                                ref name,
+                                ref message,
+                            } => runner.create_tag(&path, name, message.as_deref()).await,
                             LocalAction::Checkout(ref name) => {
                                 runner.checkout_reference(&path, name).await
                             }
@@ -283,7 +289,7 @@ impl App {
             .await;
             let _ = tx.send(BgEvent::LocalResult {
                 path,
-                label,
+                action: finished,
                 result,
                 snapshot,
             });

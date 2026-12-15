@@ -142,26 +142,26 @@ pub(super) fn word_back_start(s: &str, cursor: usize) -> usize {
     idx
 }
 
-/// Approximate `git check-ref-format --branch`: catch obviously invalid names
-/// before handing them to git.
-pub(super) fn validate_branch_name(name: &str) -> std::result::Result<(), &'static str> {
+/// Approximate `git check-ref-format`: catch obviously invalid branch or tag
+/// names before handing them to git (both follow the same rules).
+pub(super) fn validate_ref_name(name: &str) -> std::result::Result<(), &'static str> {
     if name.is_empty() {
-        return Err("branch name is empty");
+        return Err("name is empty");
     }
     if name == "@" {
-        return Err("'@' is not a valid branch name");
+        return Err("'@' is not a valid name");
     }
     if name.starts_with('-') {
-        return Err("branch name must not start with '-'");
+        return Err("name must not start with '-'");
     }
     if name.starts_with('/') || name.ends_with('/') || name.contains("//") {
-        return Err("invalid '/' placement in branch name");
+        return Err("invalid '/' placement in name");
     }
     if name.ends_with('.') || name.contains("..") {
-        return Err("invalid '.' placement in branch name");
+        return Err("invalid '.' placement in name");
     }
     if name.contains("@{") {
-        return Err("branch name must not contain '@{'");
+        return Err("name must not contain '@{'");
     }
     if name
         .split('/')
@@ -172,7 +172,7 @@ pub(super) fn validate_branch_name(name: &str) -> std::result::Result<(), &'stat
     if name.chars().any(|c| {
         c.is_whitespace() || c.is_control() || matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
     }) {
-        return Err("branch name contains invalid characters");
+        return Err("name contains invalid characters");
     }
     Ok(())
 }
@@ -182,14 +182,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_branch_name_accepts_normal_names() {
+    fn validate_ref_name_accepts_normal_names() {
         for name in ["main", "feature/foo", "release-1.2", "hotfix_x", "a/b/c"] {
-            assert!(validate_branch_name(name).is_ok(), "{name}");
+            assert!(validate_ref_name(name).is_ok(), "{name}");
         }
     }
 
     #[test]
-    fn validate_branch_name_rejects_invalid_names() {
+    fn validate_ref_name_rejects_invalid_names() {
         for name in [
             "",
             "@",
@@ -214,7 +214,7 @@ mod tests {
             "a/b.lock",
             "a\tb",
         ] {
-            assert!(validate_branch_name(name).is_err(), "{name}");
+            assert!(validate_ref_name(name).is_err(), "{name}");
         }
     }
 
