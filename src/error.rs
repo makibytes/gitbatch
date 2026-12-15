@@ -154,6 +154,12 @@ impl AppError {
     /// `(already exists)` tag rejections — none of which a force push fixes.
     pub fn suggests_force_push(&self) -> bool {
         let lower = self.to_string().to_lowercase();
+        // "Updates were rejected because the tag already exists in the
+        // remote" is about a tag, not the branch: forcing the branch would
+        // not help and must not be offered.
+        if lower.contains("tag already exists") {
+            return false;
+        }
         [
             "non-fast-forward",
             "updates were rejected because",
@@ -247,6 +253,20 @@ mod tests {
                 "force push cannot fix: {output}"
             );
         }
+    }
+
+    /// git words a refused tag push like a refused branch push ("Updates were
+    /// rejected because the tag already exists"), which must not open the
+    /// force-push dialog for the branch.
+    #[test]
+    fn a_tag_that_already_exists_on_the_remote_does_not_suggest_force_push() {
+        let error = push_failure(
+            "To origin\n\
+             ! [rejected]        v1.0 -> v1.0 (already exists)\n\
+             error: failed to push some refs to 'origin'\n\
+             hint: Updates were rejected because the tag already exists in the remote.",
+        );
+        assert!(!error.suggests_force_push());
     }
 
     #[test]

@@ -34,9 +34,9 @@ mod worktree;
 use bindings::Nav;
 use draw::{display_action, draw};
 use state::{
-    AuthPromptState, BgEvent, ConfirmAction, ConfirmPromptState, FailKind, ListView, PanelKind,
-    PanelState, PromptState, QueueOrigin, RangeSelect, RepoOpState, RepoView, SelectionOutcome,
-    SortMode, fail_kind, op_state_from_result, result_message,
+    AuthPromptState, BgEvent, ConfirmAction, ConfirmPromptState, FailKind, FollowUp, ListView,
+    LocalAction, PanelKind, PanelState, PromptState, QueueOrigin, RangeSelect, RepoOpState,
+    RepoView, SelectionOutcome, SortMode, fail_kind, op_state_from_result, result_message,
 };
 use tasks::guarded;
 // The palette is ~80 constants; naming each import would just be noise.
@@ -44,22 +44,27 @@ use tasks::guarded;
 use theme::*;
 use worktree::WtDisplayRow;
 
-/// Whether `repo` has an upstream and a commit count relevant to `mode`
-/// (ahead for Push, behind for every pull-like mode). Used both to decide
-/// what `queue_all` may select and, on a mode change, which existing
-/// `User`-origin selections have become moot for the new mode.
+/// Whether `mode` has something to do in `repo`: commits ahead of the
+/// upstream or an annotated tag not yet pushed for Push, incoming commits for
+/// every pull-like mode. Used both to decide what `queue_all` may select and,
+/// on a mode change, which existing `User`-origin selections have become moot
+/// for the new mode.
+///
+/// A branch without an upstream counts for Push (the push itself publishes it,
+/// with `-u`) but not for the pull-like modes, which have nothing to pull
+/// from. `queue_all` still skips such repos on its own: `a` never selects one.
 ///
 /// Deliberately ignores dirty/conflict state — callers that care (currently
 /// only `queue_all`) check that themselves, since how conservative to be
 /// about it differs by call site.
 fn mode_has_relevant_commits(repo: &RepoView, mode: Mode) -> bool {
     let b = &repo.snapshot.branch;
-    if b.no_upstream || b.detached {
+    if b.detached {
         return false;
     }
     match mode {
-        Mode::Push => b.ahead > 0,
-        Mode::Pull | Mode::Merge | Mode::Rebase | Mode::Fetch => b.behind > 0,
+        Mode::Push => b.no_upstream || b.ahead > 0 || !repo.unpushed_tags.is_empty(),
+        Mode::Pull | Mode::Merge | Mode::Rebase | Mode::Fetch => !b.no_upstream && b.behind > 0,
     }
 }
 
@@ -103,6 +108,9 @@ struct App {
     auth_prompt_queue: VecDeque<AuthPromptState>,
     confirm_prompt: Option<ConfirmPromptState>,
     confirm_prompt_queue: VecDeque<ConfirmPromptState>,
+    /// What to do once the running tag/commit/branch/checkout batch has
+    /// finished everywhere (see `advance_follow_up`).
+    follow_up: Option<FollowUp>,
     tick: u64,
     runner: GitRunner,
     event_tx: mpsc::UnboundedSender<BgEvent>,
@@ -168,6 +176,7 @@ impl App {
             auth_prompt_queue: VecDeque::new(),
             confirm_prompt: None,
             confirm_prompt_queue: VecDeque::new(),
+            follow_up: None,
             tick: 0,
             runner,
             event_tx: tx,
@@ -496,8 +505,16 @@ impl App {
     /// notice instead reports how many of those no longer have anything
     /// relevant to do in the new mode, so the user can review before `Enter`.
     fn set_mode(&mut self, mode: Mode) {
+        if let Some(notice) = self.switch_mode(mode) {
+            self.set_notice(notice);
+        }
+    }
+
+    /// The work of `set_mode`, returning the notice for it (`None` when the
+    /// mode was already `mode`) so a caller can fold it into a notice of its own.
+    fn switch_mode(&mut self, mode: Mode) -> Option<String> {
         if self.mode == mode {
-            return;
+            return None;
         }
         self.mode = mode;
 
@@ -531,7 +548,7 @@ impl App {
                 mode.as_str()
             );
         }
-        self.set_notice(notice);
+        Some(notice)
     }
 
     fn queue_all(&mut self) -> SelectionOutcome {
@@ -749,6 +766,10 @@ impl App {
                     repo.state = if result.is_ok() {
                         // A successful remote op supersedes a stale startup-fetch failure.
                         repo.fetch_error = None;
+                        // A push carries the annotated tags along.
+                        if action.is_push() {
+                            repo.unpushed_tags.clear();
+                        }
                         RepoOpState::Success(message)
                     } else {
                         let kind = if suggest_force {
@@ -790,17 +811,28 @@ impl App {
             }
             BgEvent::LocalResult {
                 path,
-                label,
+                action,
                 result,
                 snapshot,
             } => {
                 if let Some(repo) = self.repo_mut(&path) {
                     repo.fetching = false;
-                    repo.state = op_state_from_result(&result, &format!("{label} done"));
+                    repo.state = op_state_from_result(&result, &format!("{} done", action.label()));
                     if let Some(snap) = snapshot {
                         repo.apply_op_snapshot(snap);
                     }
+                    // Remember what a push still has to carry. Lightweight
+                    // tags are not tracked: nothing ever pushes them.
+                    if result.is_ok()
+                        && let LocalAction::CreateTag {
+                            name,
+                            message: Some(_),
+                        } = &action
+                    {
+                        repo.unpushed_tags.push(name.clone());
+                    }
                 }
+                self.advance_follow_up(&path, &action, result.is_ok());
             }
             BgEvent::RefreshComplete { snapshots } => {
                 let mut recheck: Vec<(PathBuf, String, bool)> = Vec::new();
@@ -914,6 +946,67 @@ impl App {
         }
     }
 
+    // ── Follow-up after a local batch ────────────────────────────────────────
+
+    /// Account for one repo's result in the running batch. When it was the
+    /// last one, carry out the follow-up: select the repos that succeeded
+    /// again and move on to the mode that usually comes next, so `Enter`
+    /// continues the workflow (tag → push, checkout → pull, …).
+    fn advance_follow_up(&mut self, path: &Path, action: &LocalAction, ok: bool) {
+        let Some(follow_up) = self.follow_up.as_mut() else {
+            return;
+        };
+        if follow_up.action != *action || !follow_up.pending.remove(path) {
+            return;
+        }
+        if ok {
+            follow_up.succeeded.insert(path.to_path_buf());
+        } else {
+            follow_up.failed += 1;
+        }
+        if !follow_up.pending.is_empty() {
+            return;
+        }
+        if let Some(follow_up) = self.follow_up.take() {
+            self.finish_follow_up(&follow_up);
+        }
+    }
+
+    fn finish_follow_up(&mut self, follow_up: &FollowUp) {
+        // Nothing went through: the failed rows say why, and there is no
+        // next step to suggest.
+        if follow_up.succeeded.is_empty() {
+            return;
+        }
+        if follow_up.reselect {
+            for repo in &mut self.repos {
+                // Still showing the result: one the user has cleared with
+                // Esc meanwhile stays cleared.
+                if follow_up.succeeded.contains(&repo.snapshot.path)
+                    && matches!(repo.state, RepoOpState::Success(_))
+                {
+                    repo.state = RepoOpState::Queued(QueueOrigin::User);
+                }
+            }
+        }
+
+        let mut notice = follow_up.action.follow_up_summary();
+        let total = follow_up.succeeded.len() + follow_up.failed;
+        if total > 1 {
+            let _ = write!(notice, " in {} repos", follow_up.succeeded.len());
+        }
+        if follow_up.failed > 0 {
+            let _ = write!(notice, " · {} failed", follow_up.failed);
+        }
+        // A mode the user picked by hand while the batch ran stays.
+        if self.mode == follow_up.mode_at_start
+            && let Some(mode_notice) = self.switch_mode(follow_up.mode)
+        {
+            let _ = write!(notice, " · {mode_notice}");
+        }
+        self.set_notice(notice);
+    }
+
     // ── Operations ────────────────────────────────────────────────────────────
 
     fn run_current_mode(&mut self) {
@@ -946,7 +1039,7 @@ impl App {
         self.enqueue_confirm(ConfirmPromptState {
             title: "Push?",
             subject: format!("Push to {} remotes", paths.len()),
-            warning: "Pushes local commits to each repository's remote.".into(),
+            warning: "Pushes commits and annotated tags to each remote.".into(),
             action: ConfirmAction::PushBatch { paths },
         });
     }
@@ -1094,7 +1187,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyModifiers};
 
     use super::{
-        state::{CommitField, PromptKind},
+        state::{PromptField, PromptKind},
         tasks::internal_error,
         *,
     };
@@ -1234,6 +1327,23 @@ mod tests {
         );
     }
 
+    /// The confirm dialog is 60 columns wide with a 2-column margin on each
+    /// side and does not wrap: a longer warning is silently cut off.
+    #[tokio::test]
+    async fn the_push_confirmation_warning_fits_the_dialog() {
+        let mut app = app_with_selected(&["a", "b"]);
+
+        app.run_action_on_targets(Mode::Push);
+
+        let prompt = app.confirm_prompt.as_ref().expect("a confirmation");
+        assert!(prompt.warning.contains("annotated tags"));
+        assert!(
+            prompt.warning.chars().count() <= 56,
+            "clipped: {:?}",
+            prompt.warning
+        );
+    }
+
     /// Ctrl/Alt chords used to fall through to the plain letter they share a
     /// key with: Ctrl+P pulled, Ctrl+F fetched, Ctrl+B opened branches and,
     /// in worktree mode, Ctrl+D removed the worktree.
@@ -1253,7 +1363,7 @@ mod tests {
         }];
 
         let letters = "abcdfgilmnopqstuvwxyz";
-        let uppercase = "ADGLOPSUWXQ";
+        let uppercase = "ADGLOPSTUWXQ";
         for key in letters.chars().chain(uppercase.chars()).chain(['?', ' ']) {
             // Ctrl+C is the one deliberate chord: it quits.
             for mods in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
@@ -1348,7 +1458,7 @@ mod tests {
         // The push finishes: ahead drops to 0.
         app.apply_bg_event(BgEvent::LocalResult {
             path: path.clone(),
-            label: "push",
+            action: LocalAction::StashPop,
             result: Ok(String::new()),
             snapshot: Some(snapshot_ahead("repo", 0)),
         });
@@ -1367,7 +1477,7 @@ mod tests {
         let path = app.repos[0].snapshot.path.clone();
         app.apply_bg_event(BgEvent::LocalResult {
             path: path.clone(),
-            label: "commit",
+            action: LocalAction::StashPop,
             result: Ok(String::new()),
             snapshot: Some(snapshot_ahead("repo", 1)),
         });
@@ -1469,6 +1579,298 @@ mod tests {
         assert!(!app.loading, "loading still finishes");
     }
 
+    // ── Follow-up after a local batch ────────────────────────────────────────
+
+    fn app_with_selected(names: &[&str]) -> App {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.loading = false;
+        app.repos = names
+            .iter()
+            .map(|name| {
+                let mut repo = test_repo_view(name, false);
+                repo.state = RepoOpState::Queued(QueueOrigin::User);
+                repo
+            })
+            .collect();
+        app
+    }
+
+    /// Start a tag batch over the current targets, as submitting the prompt does.
+    fn start_tag_batch(app: &mut App, name: &str, lightweight: bool) -> LocalAction {
+        let action = LocalAction::new_tag(name, "", lightweight);
+        let paths = app.target_paths();
+        app.spawn_local_ops(paths, &action);
+        action
+    }
+
+    /// Deliver `repo`'s result for `action`, as the background task would.
+    fn finish_local(app: &mut App, repo: &str, action: &LocalAction, ok: bool) {
+        let result = if ok {
+            Ok(String::new())
+        } else {
+            Err(git_err("fatal: tag 'v1.0' already exists"))
+        };
+        app.apply_bg_event(BgEvent::LocalResult {
+            path: PathBuf::from(repo),
+            action: action.clone(),
+            result,
+            snapshot: None,
+        });
+    }
+
+    fn is_selected(app: &App, index: usize) -> bool {
+        matches!(
+            app.repos[index].state,
+            RepoOpState::Queued(QueueOrigin::User)
+        )
+    }
+
+    #[tokio::test]
+    async fn after_tagging_the_repos_stay_selected_and_the_mode_becomes_push() {
+        let mut app = app_with_selected(&["a", "b"]);
+        let action = start_tag_batch(&mut app, "v1.0", false);
+
+        finish_local(&mut app, "a", &action, true);
+        assert_eq!(app.mode, Mode::Pull, "the batch is not over yet");
+        assert!(matches!(app.repos[0].state, RepoOpState::Success(_)));
+
+        finish_local(&mut app, "b", &action, true);
+        assert_eq!(app.mode, Mode::Push);
+        assert!(is_selected(&app, 0) && is_selected(&app, 1));
+        assert_eq!(app.repos[0].unpushed_tags, ["v1.0"]);
+        assert_eq!(app.repos[1].unpushed_tags, ["v1.0"]);
+        assert!(app.follow_up.is_none());
+        let notice = app.active_notice().unwrap();
+        assert!(notice.starts_with("Tagged v1.0 in 2 repos"), "{notice}");
+        assert!(notice.contains("Mode: push"), "{notice}");
+        // Nothing was lost to the mode change: the selection is a deliberate one.
+        assert_eq!(app.queued_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_repo_keeps_its_marker_and_drops_out_of_the_selection() {
+        let mut app = app_with_selected(&["a", "b", "c"]);
+        let action = start_tag_batch(&mut app, "v1.0", false);
+
+        finish_local(&mut app, "a", &action, true);
+        finish_local(&mut app, "b", &action, false);
+        finish_local(&mut app, "c", &action, true);
+
+        assert!(is_selected(&app, 0) && is_selected(&app, 2));
+        assert!(matches!(app.repos[1].state, RepoOpState::Fail { .. }));
+        assert!(app.repos[1].unpushed_tags.is_empty());
+        assert_eq!(app.mode, Mode::Push);
+        let notice = app.active_notice().unwrap();
+        assert!(notice.contains("in 2 repos · 1 failed"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn if_every_repo_fails_nothing_changes() {
+        let mut app = app_with_selected(&["a", "b"]);
+        let action = start_tag_batch(&mut app, "v1.0", false);
+
+        finish_local(&mut app, "a", &action, false);
+        finish_local(&mut app, "b", &action, false);
+
+        assert_eq!(app.mode, Mode::Pull);
+        assert_eq!(app.queued_count(), 0);
+        assert!(app.repos.iter().all(|r| r.state.has_result()));
+        assert!(app.active_notice().is_none());
+        assert!(app.follow_up.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_lightweight_tag_changes_neither_selection_nor_mode() {
+        let mut app = app_with_selected(&["a", "b"]);
+        let action = start_tag_batch(&mut app, "scratch", true);
+
+        finish_local(&mut app, "a", &action, true);
+        finish_local(&mut app, "b", &action, true);
+
+        assert_eq!(app.mode, Mode::Pull);
+        assert_eq!(app.queued_count(), 0);
+        assert!(matches!(app.repos[0].state, RepoOpState::Success(_)));
+        assert!(
+            app.repos.iter().all(|r| r.unpushed_tags.is_empty()),
+            "a lightweight tag is never pushed, so nothing is waiting to be"
+        );
+    }
+
+    #[tokio::test]
+    async fn tagging_the_repo_under_the_cursor_switches_the_mode_without_selecting_it() {
+        let mut app = app_with_selected(&["a", "b"]);
+        for repo in &mut app.repos {
+            repo.state = RepoOpState::Idle;
+        }
+        let action = start_tag_batch(&mut app, "v1.0", false);
+
+        finish_local(&mut app, "a", &action, true);
+
+        assert_eq!(app.mode, Mode::Push);
+        assert!(
+            matches!(app.repos[0].state, RepoOpState::Success(_)),
+            "it keeps its result marker; there was no selection to restore"
+        );
+        assert_eq!(app.queued_count(), 0);
+        let notice = app.active_notice().unwrap();
+        assert!(notice.starts_with("Tagged v1.0 · Mode: push"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn a_mode_chosen_while_the_batch_runs_is_kept() {
+        let mut app = app_with_selected(&["a", "b"]);
+        let action = start_tag_batch(&mut app, "v1.0", false);
+        app.set_mode(Mode::Rebase);
+
+        finish_local(&mut app, "a", &action, true);
+        finish_local(&mut app, "b", &action, true);
+
+        assert_eq!(app.mode, Mode::Rebase);
+        assert_eq!(app.queued_count(), 2, "the selection still comes back");
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_result_does_not_count_toward_the_batch() {
+        let mut app = app_with_selected(&["a", "b"]);
+        let action = start_tag_batch(&mut app, "v1.0", false);
+
+        finish_local(&mut app, "a", &LocalAction::StashPop, true);
+        finish_local(&mut app, "a", &action, true);
+        assert!(
+            app.follow_up.is_some(),
+            "b has not reported; the stash pop on a did not stand in for it"
+        );
+
+        finish_local(&mut app, "b", &action, true);
+        assert!(app.follow_up.is_none());
+        assert_eq!(app.mode, Mode::Push);
+    }
+
+    #[tokio::test]
+    async fn a_row_cleared_with_esc_before_the_batch_ends_stays_cleared() {
+        let mut app = app_with_selected(&["a", "b"]);
+        let action = start_tag_batch(&mut app, "v1.0", false);
+        finish_local(&mut app, "a", &action, true);
+        app.repos[0].state = RepoOpState::Idle; // the user pressed Esc on it
+
+        finish_local(&mut app, "b", &action, true);
+
+        assert_eq!(app.repos[0].state.icon(0), " ");
+        assert!(is_selected(&app, 1));
+    }
+
+    #[tokio::test]
+    async fn after_a_checkout_the_mode_becomes_pull() {
+        let mut app = app_with_selected(&["a", "b"]);
+        app.mode = Mode::Push;
+        let action = LocalAction::Checkout("main".into());
+        let paths = app.target_paths();
+        app.spawn_local_ops(paths, &action);
+
+        finish_local(&mut app, "a", &action, true);
+        finish_local(&mut app, "b", &action, true);
+
+        assert_eq!(app.mode, Mode::Pull);
+        assert_eq!(app.queued_count(), 2);
+        let notice = app.active_notice().unwrap();
+        assert!(
+            notice.starts_with("Switched to main in 2 repos"),
+            "{notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn after_a_commit_the_mode_becomes_push() {
+        let mut app = app_with_selected(&["a"]);
+        let action = LocalAction::Commit("message".into());
+        let paths = app.target_paths();
+        app.spawn_local_ops(paths, &action);
+
+        finish_local(&mut app, "a", &action, true);
+
+        assert_eq!(app.mode, Mode::Push);
+    }
+
+    fn push_result(app: &mut App, repo: &str, ok: bool) {
+        let result = if ok {
+            Ok(String::new())
+        } else {
+            Err(git_err(
+                "fatal: unable to access: Failed to connect to host",
+            ))
+        };
+        app.apply_bg_event(BgEvent::OpResult {
+            path: PathBuf::from(repo),
+            action: RemoteAction::Push { force: false },
+            result,
+            snapshot: None,
+        });
+    }
+
+    #[tokio::test]
+    async fn a_successful_push_clears_the_unpushed_tags_and_a_failed_one_keeps_them() {
+        let mut app = app_with_selected(&["a", "b"]);
+        app.repos[0].unpushed_tags = vec!["v1.0".into()];
+        app.repos[1].unpushed_tags = vec!["v1.0".into()];
+
+        push_result(&mut app, "a", true);
+        push_result(&mut app, "b", false);
+
+        assert!(app.repos[0].unpushed_tags.is_empty());
+        assert_eq!(app.repos[1].unpushed_tags, ["v1.0"]);
+    }
+
+    fn repo_with_upstream(name: &str, ahead: u32) -> RepoView {
+        let mut repo = test_repo_view(name, false);
+        repo.snapshot.branch.upstream = Some("origin/main".into());
+        repo.snapshot.branch.ahead = ahead;
+        repo.state = RepoOpState::Queued(QueueOrigin::User);
+        repo
+    }
+
+    #[test]
+    fn push_has_something_to_do_for_unpushed_tags_and_unpublished_branches() {
+        let up_to_date = repo_with_upstream("up-to-date", 0);
+        let ahead = repo_with_upstream("ahead", 2);
+        let mut tagged = repo_with_upstream("tagged", 0);
+        tagged.unpushed_tags = vec!["v1.0".into()];
+        let mut unpublished = repo_with_upstream("unpublished", 0);
+        unpublished.snapshot.branch.upstream = None;
+        unpublished.snapshot.branch.no_upstream = true;
+        let mut detached = repo_with_upstream("detached", 3);
+        detached.snapshot.branch.detached = true;
+
+        assert!(!mode_has_relevant_commits(&up_to_date, Mode::Push));
+        assert!(mode_has_relevant_commits(&ahead, Mode::Push));
+        assert!(mode_has_relevant_commits(&tagged, Mode::Push));
+        assert!(
+            mode_has_relevant_commits(&unpublished, Mode::Push),
+            "pushing publishes the branch"
+        );
+        assert!(!mode_has_relevant_commits(&detached, Mode::Push));
+        // Nothing to pull from without an upstream.
+        assert!(!mode_has_relevant_commits(&unpublished, Mode::Pull));
+    }
+
+    #[tokio::test]
+    async fn switching_to_push_does_not_call_tagged_or_unpublished_repos_idle() {
+        let mut app = App::new(GitRunner::default(), Mode::Pull, false, 0);
+        app.loading = false;
+        let mut tagged = repo_with_upstream("tagged", 0);
+        tagged.unpushed_tags = vec!["v1.0".into()];
+        let mut unpublished = repo_with_upstream("unpublished", 0);
+        unpublished.snapshot.branch.upstream = None;
+        unpublished.snapshot.branch.no_upstream = true;
+        app.repos = vec![tagged, unpublished, repo_with_upstream("idle", 0)];
+
+        app.set_mode(Mode::Push);
+
+        assert_eq!(
+            app.active_notice(),
+            Some("Mode: push · 1 of 3 selected have nothing to push")
+        );
+    }
+
     #[allow(clippy::unused_async)] // must be a future for `guarded`
     async fn explode() -> Result<String> {
         panic!("boom");
@@ -1509,7 +1911,8 @@ mod tests {
             cursor: "feature/test".len(),
             error: None,
             description: String::new(),
-            commit_field: CommitField::Subject,
+            field: PromptField::Subject,
+            lightweight: false,
         });
 
         let quit = app

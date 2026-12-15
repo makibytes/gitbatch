@@ -352,6 +352,10 @@ impl GitRunner {
                 // A branch without an upstream can't plain-push; push with -u
                 // so the remote branch is created and tracking is set.
                 if self.upstream_configured(dir).await {
+                    // `--follow-tags` sends the annotated tags that point at
+                    // commits this push transports — and only those:
+                    // lightweight tags are local by convention and never
+                    // leave the machine.
                     if force {
                         // `--force-with-lease` alone compares against the
                         // locally cached remote-tracking ref, which
@@ -364,12 +368,18 @@ impl GitRunner {
                         // closing that gap.
                         self.run_args(
                             dir,
-                            &["push", "--force-with-lease", "--force-if-includes"],
+                            &[
+                                "push",
+                                "--follow-tags",
+                                "--force-with-lease",
+                                "--force-if-includes",
+                            ],
                             credentials,
                         )
                         .await
                     } else {
-                        self.run_args(dir, &["push"], credentials).await
+                        self.run_args(dir, &["push", "--follow-tags"], credentials)
+                            .await
                     }
                 } else {
                     let remotes = self.run_simple(dir, ["remote"]).await.unwrap_or_default();
@@ -382,7 +392,7 @@ impl GitRunner {
                             .find(|line| !line.is_empty())
                             .unwrap_or("origin")
                     };
-                    let mut args = vec!["push", "-u", remote, "HEAD"];
+                    let mut args = vec!["push", "--follow-tags", "-u", remote, "HEAD"];
                     if force {
                         args.push("--force-with-lease");
                         args.push("--force-if-includes");
@@ -503,6 +513,23 @@ impl GitRunner {
 
     pub async fn create_branch(&self, dir: &Path, name: &str) -> Result<String> {
         self.run_simple(dir, ["checkout", "-b", name]).await
+    }
+
+    /// Tag HEAD: annotated (`-a`, with `message`) or, without one,
+    /// lightweight. Annotated tags are the ones `push --follow-tags` shares.
+    pub async fn create_tag(
+        &self,
+        dir: &Path,
+        name: &str,
+        message: Option<&str>,
+    ) -> Result<String> {
+        match message {
+            Some(message) => {
+                self.run_simple(dir, ["tag", "-a", name, "-m", message])
+                    .await
+            }
+            None => self.run_simple(dir, ["tag", name]).await,
+        }
     }
 
     pub async fn checkout_reference(&self, dir: &Path, name: &str) -> Result<String> {
@@ -1284,6 +1311,103 @@ mod tests {
         assert!(branches.iter().any(|b| b.name == "remotes/origin/feature"));
         let local = branches.iter().find(|b| b.name == "feature").unwrap();
         assert_eq!(local.upstream.as_deref(), Some("origin/feature"));
+    }
+
+    #[tokio::test]
+    async fn create_tag_makes_an_annotated_tag_with_a_message_or_a_lightweight_one() {
+        let repo = init_repo();
+        let runner = GitRunner::default();
+
+        runner
+            .create_tag(repo.path(), "v1.0", Some("first release"))
+            .await
+            .unwrap();
+        runner
+            .create_tag(repo.path(), "scratch", None)
+            .await
+            .unwrap();
+
+        // An annotated tag is its own object; a lightweight one is just a
+        // name for the commit.
+        assert_eq!(git_output(repo.path(), ["cat-file", "-t", "v1.0"]), "tag");
+        assert_eq!(
+            git_output(repo.path(), ["cat-file", "-t", "scratch"]),
+            "commit"
+        );
+        assert_eq!(
+            git_output(repo.path(), ["tag", "-n1", "--list", "v1.0"]),
+            "v1.0            first release"
+        );
+    }
+
+    #[tokio::test]
+    async fn tagging_an_existing_name_fails() {
+        let repo = init_repo();
+        let runner = GitRunner::default();
+        runner
+            .create_tag(repo.path(), "v1.0", Some("one"))
+            .await
+            .unwrap();
+
+        assert!(
+            runner
+                .create_tag(repo.path(), "v1.0", Some("two"))
+                .await
+                .is_err()
+        );
+    }
+
+    /// Push shares annotated tags (even when the branch itself is already up
+    /// to date) and never a lightweight one.
+    #[tokio::test]
+    async fn push_sends_annotated_tags_but_not_lightweight_ones() {
+        let (_root, clone) = init_repo_with_origin();
+        let runner = GitRunner::default();
+        runner
+            .create_tag(&clone, "v1.0", Some("release"))
+            .await
+            .unwrap();
+        runner.create_tag(&clone, "scratch", None).await.unwrap();
+
+        runner
+            .run_remote_action(&clone, RemoteAction::Push { force: false }, None)
+            .await
+            .unwrap();
+
+        let remote_tags = git_output(&clone, ["ls-remote", "--tags", "origin"]);
+        assert!(remote_tags.contains("refs/tags/v1.0"), "{remote_tags}");
+        assert!(!remote_tags.contains("scratch"), "{remote_tags}");
+    }
+
+    #[tokio::test]
+    async fn push_without_upstream_and_force_push_also_follow_tags() {
+        let (_root, clone) = init_repo_with_origin();
+        let runner = GitRunner::default();
+
+        // No upstream: the `-u origin HEAD` form.
+        git(&clone, ["checkout", "-b", "feature"]);
+        runner
+            .create_tag(&clone, "v2.0", Some("feature release"))
+            .await
+            .unwrap();
+        runner
+            .run_remote_action(&clone, RemoteAction::Push { force: false }, None)
+            .await
+            .unwrap();
+
+        // Upstream set: the force-with-lease form.
+        runner
+            .create_tag(&clone, "v2.1", Some("next"))
+            .await
+            .unwrap();
+        runner
+            .run_remote_action(&clone, RemoteAction::Push { force: true }, None)
+            .await
+            .unwrap();
+
+        let remote_tags = git_output(&clone, ["ls-remote", "--tags", "origin"]);
+        assert!(remote_tags.contains("refs/tags/v2.0"), "{remote_tags}");
+        assert!(remote_tags.contains("refs/tags/v2.1"), "{remote_tags}");
     }
 
     /// `git pull --progress` forces `\r`-separated progress frames into the

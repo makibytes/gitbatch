@@ -13,8 +13,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::{
     App, ColWidths,
     state::{
-        AuthPromptState, CommitField, ConfirmAction, ConfirmPromptState, CredentialField,
-        PanelKind, PromptKind, PromptState, RepoOpState, RepoView, SortMode, branch_text,
+        AuthPromptState, ConfirmAction, ConfirmPromptState, CredentialField, PanelKind,
+        PromptField, PromptKind, PromptState, RepoOpState, RepoView, SortMode, branch_text,
     },
     worktree::WtDisplayRow,
 };
@@ -677,6 +677,15 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                 if repo.snapshot.stash_count > 0 {
                     let _ = write!(s, "  {{{}}}", repo.snapshot.stash_count);
                 }
+                match repo.unpushed_tags.as_slice() {
+                    [] => {}
+                    [tag] => {
+                        let _ = write!(s, "  tag {tag} to push");
+                    }
+                    tags => {
+                        let _ = write!(s, "  tags {} to push", tags.join(", "));
+                    }
+                }
                 if repo.fetch_error.is_some() {
                     s.push_str("  ⚠ auto-fetch failed");
                 }
@@ -767,7 +776,7 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
                     mode_w,
                 )
             }
-            _ if repo.snapshot.branch.ahead > 0 => {
+            _ if repo.snapshot.branch.ahead > 0 || !repo.unpushed_tags.is_empty() => {
                 let scoped = format!("  {} · P:push  TAB:lazygit ", app.selection_scope_label());
                 fit_hint(
                     &[&scoped, "  P:push  TAB:lazygit ", "  P  TAB ", "  ?:help "],
@@ -884,7 +893,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
         Line::from(""),
         section_line("Local"),
         kv_line("c", "commit"),
-        kv_line("n", "new branch"),
+        kv_line("n / T", "new branch / new tag"),
         kv_line("u", "set upstream"),
         kv_line("U", "reset to upstream"),
         kv_line("s / g / d", "stash / pop / drop"),
@@ -1254,9 +1263,9 @@ fn draw_auth_popup(frame: &mut Frame, area: Rect, prompt: &AuthPromptState) {
 }
 
 fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_count: usize) {
-    let is_commit = prompt.kind == PromptKind::Commit;
+    let has_description = prompt.kind.has_description();
     let popup_w = 64u16.min(area.width.saturating_sub(4));
-    let popup_h = if is_commit { 14u16 } else { 7u16 };
+    let popup_h = if has_description { 14u16 } else { 7u16 };
     let popup_area = centered_rect(popup_w, popup_h, area);
 
     frame.render_widget(Clear, popup_area);
@@ -1276,21 +1285,28 @@ fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_
         .add_modifier(Modifier::BOLD);
     let inactive = Style::default().fg(C_HELP_FG);
 
-    if is_commit {
-        let subj_active = prompt.commit_field == CommitField::Subject;
-        let subj_indicator = if subj_active { ">" } else { " " };
-        let desc_indicator = if subj_active { " " } else { ">" };
-        let subj_style = if subj_active { active } else { inactive };
-        let desc_style = if subj_active { inactive } else { active };
+    if has_description {
+        let is_tag = prompt.kind == PromptKind::Tag;
+        let on = |field: PromptField| prompt.field == field;
+        let marker = |field: PromptField| if on(field) { "> " } else { "  " };
+        let style_of = |field: PromptField| if on(field) { active } else { inactive };
+        // A lightweight tag has no message: the description is shown but
+        // greyed out, and keeps its text for when the box is unchecked.
+        let desc_style = if prompt.lightweight {
+            Style::default().fg(C_DIM_FG)
+        } else {
+            style_of(PromptField::Description)
+        };
 
-        let subj_spans = if subj_active {
+        let subj_style = style_of(PromptField::Subject);
+        let subj_spans = if on(PromptField::Subject) {
             cursor_spans(&prompt.input, prompt.cursor, subj_style)
         } else {
             vec![Span::styled(prompt.input.clone(), subj_style)]
         };
 
         // Show up to 4 visible description lines.
-        let desc_text = if !subj_active {
+        let desc_text = if on(PromptField::Description) {
             format!("{}_", prompt.description)
         } else {
             prompt.description.clone()
@@ -1307,50 +1323,83 @@ fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_
             }
         };
 
+        let section = Style::default().fg(C_SECTION_HDR);
+        let first_label = if is_tag {
+            "Tag name:    "
+        } else {
+            "Summary:     "
+        };
         let mut subj_line = vec![
-            Span::styled(
-                format!("{subj_indicator} "),
-                Style::default().fg(C_SECTION_HDR),
-            ),
-            Span::styled("Summary:     ", Style::default().fg(C_SECTION_HDR)),
+            Span::styled(marker(PromptField::Subject), section),
+            Span::styled(first_label, section),
         ];
         subj_line.extend(subj_spans);
+        let error_line = match prompt.error {
+            Some(e) => Line::from(Span::styled(
+                format!("  {e}"),
+                Style::default().fg(C_FAIL_FG),
+            )),
+            None => Line::from(""),
+        };
+        let desc_header = if prompt.lightweight {
+            "Description: (ignored for a lightweight tag)"
+        } else {
+            "Description:"
+        };
         let mut lines: Vec<Line> = vec![
             Line::from(subj_line),
-            Line::from(""),
+            error_line,
             Line::from(vec![
-                Span::styled(
-                    format!("{desc_indicator} "),
-                    Style::default().fg(C_SECTION_HDR),
-                ),
-                Span::styled("Description:", Style::default().fg(C_SECTION_HDR)),
+                Span::styled(marker(PromptField::Description), section),
+                Span::styled(desc_header, section),
             ]),
         ];
         for dl in &desc_lines {
             lines.push(Line::from(Span::styled(format!("  {dl}"), desc_style)));
         }
-        // Pad to keep the hint line at a stable position.
+        // Pad to keep the lines below at a stable position.
         for _ in desc_lines.len()..4 {
             lines.push(Line::from(""));
         }
-        lines.push(Line::from(""));
-        if subj_active {
+        if is_tag {
+            let tick = if prompt.lightweight { "x" } else { " " };
             lines.push(Line::from(vec![
-                key_span("Enter"),
-                plain(" commit  "),
-                key_span("Tab"),
-                plain(" description  "),
-                key_span("Esc"),
-                plain(" cancel"),
-            ]));
-        } else {
-            lines.push(Line::from(vec![
-                key_span("Tab"),
-                plain(" summary  "),
-                key_span("Esc"),
-                plain(" cancel"),
+                Span::styled(marker(PromptField::Lightweight), section),
+                Span::styled(
+                    format!("[{tick}] lightweight tag (local only, never pushed)"),
+                    style_of(PromptField::Lightweight),
+                ),
             ]));
         }
+        lines.push(Line::from(""));
+
+        let hint: &[(&str, &str)] = match (prompt.kind, prompt.field) {
+            (PromptKind::Tag, PromptField::Subject) => &[
+                ("Enter", " create  "),
+                ("Tab", " next  "),
+                ("Esc", " cancel"),
+            ],
+            (PromptKind::Tag, PromptField::Description) => {
+                &[("Tab", " next  "), ("Esc", " cancel")]
+            }
+            (_, PromptField::Lightweight) => &[
+                ("Space", " toggle  "),
+                ("Enter", " create  "),
+                ("Tab", " name  "),
+                ("Esc", " cancel"),
+            ],
+            (_, PromptField::Subject) => &[
+                ("Enter", " commit  "),
+                ("Tab", " description  "),
+                ("Esc", " cancel"),
+            ],
+            (_, PromptField::Description) => &[("Tab", " summary  "), ("Esc", " cancel")],
+        };
+        lines.push(Line::from(
+            hint.iter()
+                .flat_map(|(key, text)| [key_span(key), plain(text)])
+                .collect::<Vec<_>>(),
+        ));
         frame.render_widget(Paragraph::new(lines), inner);
     } else {
         let mut input_line = vec![Span::styled("> ", active)];
@@ -1653,7 +1702,117 @@ mod tests {
             });
             render(&mut app, width, height);
             app.confirm_prompt = None;
+            for field in [
+                PromptField::Subject,
+                PromptField::Description,
+                PromptField::Lightweight,
+            ] {
+                app.prompt = Some(tag_prompt(field, true));
+                render(&mut app, width, height);
+            }
+            app.prompt = None;
         }
+    }
+
+    fn tag_prompt(field: PromptField, lightweight: bool) -> PromptState {
+        PromptState {
+            kind: PromptKind::Tag,
+            input: "v1.0".into(),
+            cursor: 4,
+            error: None,
+            description: "First release".into(),
+            field,
+            lightweight,
+        }
+    }
+
+    #[test]
+    fn the_tag_popup_shows_name_description_and_the_lightweight_checkbox() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.prompt = Some(tag_prompt(PromptField::Subject, false));
+
+        let text = screen(&mut app, 100, 30);
+
+        for needle in [
+            "New Tag",
+            "Tag name:",
+            "v1.0",
+            "Description:",
+            "First release",
+            "[ ] lightweight tag",
+            "Enter create",
+        ] {
+            assert!(text.contains(needle), "{needle:?} missing:\n{text}");
+        }
+        assert!(!text.contains("ignored"), "{text}");
+    }
+
+    #[test]
+    fn a_checked_lightweight_box_says_the_description_is_ignored() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.prompt = Some(tag_prompt(PromptField::Lightweight, true));
+
+        let text = screen(&mut app, 100, 30);
+
+        assert!(text.contains("[x] lightweight tag"), "{text}");
+        assert!(text.contains("ignored for a lightweight tag"), "{text}");
+        assert!(
+            text.contains("First release"),
+            "the typed text stays visible (greyed out): {text}"
+        );
+        assert!(text.contains("Space toggle"), "{text}");
+    }
+
+    #[test]
+    fn the_tag_popup_shows_a_name_error_and_the_repo_count() {
+        let mut app = app_with(vec![
+            repo("alpha", "main", 0, 0),
+            repo("beta", "main", 0, 0),
+        ]);
+        for repo in &mut app.repos {
+            repo.state = RepoOpState::Queued(super::super::state::QueueOrigin::User);
+        }
+        let mut prompt = tag_prompt(PromptField::Subject, false);
+        prompt.error = Some("name contains invalid characters");
+        app.prompt = Some(prompt);
+
+        let text = screen(&mut app, 100, 30);
+
+        assert!(text.contains("New Tag — 2 repos"), "{text}");
+        assert!(text.contains("name contains invalid characters"), "{text}");
+    }
+
+    #[test]
+    fn the_commit_popup_keeps_its_layout() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        let mut prompt = tag_prompt(PromptField::Subject, false);
+        prompt.kind = PromptKind::Commit;
+        prompt.input = "fix it".into();
+        app.prompt = Some(prompt);
+
+        let text = screen(&mut app, 100, 30);
+
+        for needle in ["Summary:", "fix it", "Description:", "Enter commit"] {
+            assert!(text.contains(needle), "{needle:?} missing:\n{text}");
+        }
+        assert!(
+            !text.contains("lightweight"),
+            "only the tag prompt has the checkbox:\n{text}"
+        );
+    }
+
+    #[test]
+    fn a_repo_with_an_unpushed_tag_says_so_and_hints_at_push() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.repos[0].unpushed_tags = vec!["v1.0".into()];
+
+        let text = screen(&mut app, 120, 20);
+        assert!(text.contains("tag v1.0 to push"), "{text}");
+        assert!(text.contains("P:push"), "{text}");
+
+        app.repos[0].unpushed_tags.push("v1.1".into());
+        let text = screen(&mut app, 120, 20);
+        assert!(text.contains("tags v1.0, v1.1 to push"), "{text}");
     }
 
     #[test]
@@ -1696,6 +1855,7 @@ mod tests {
             "h/l",
             "R ",
             "s / g / d",
+            "n / T",
             "info (git status)",
         ] {
             assert!(text.contains(needle), "{needle:?} missing:\n{text}");
