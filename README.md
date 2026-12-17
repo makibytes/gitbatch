@@ -45,6 +45,7 @@ gitbatch                          # scan current directory
 gitbatch -d ~/src                 # scan a specific directory
 gitbatch -d ~/src -r 2            # scan recursively (depth 2)
 gitbatch --no-fetch               # don't fetch all remotes at startup
+gitbatch --theme light            # force the light palette (auto | dark | light)
 gitbatch -q                       # quick mode: batch pull without TUI
 gitbatch -q -m merge              # quick mode: batch merge
 gitbatch -m push                  # start TUI in push mode
@@ -145,11 +146,33 @@ auto_stash: false   # stash a dirty tree before pull/merge/rebase, restore after
 fetch_on_start: true  # fetch all remotes when the TUI starts (--no-fetch turns it off)
 refresh_interval: 30  # seconds between status refreshes; 0 = only on R (otherwise >= 5)
 fetch_interval: 0     # seconds between repeated fetches; 0 = only at startup (otherwise >= 60)
+theme: auto         # colour palette: auto | dark | light (--theme overrides it)
 ```
 
 `~` at the start of a path is expanded; directories that don't exist are reported when the TUI starts. With `fetch_interval` set, repositories that fall behind during a session are queued for pulling just like after the startup fetch.
 
 ### Colours
+
+gitbatch has a dark and a light palette and picks the one that fits your terminal: at startup it asks the terminal for its background colour (the OSC 11 query that most current terminals answer: kitty, Alacritty, WezTerm, iTerm2, GNOME Terminal, Konsole, macOS Terminal, Windows Terminal ≥ 1.22, tmux ≥ 3.4, …). If the terminal doesn't answer, gitbatch assumes dark. Override the guess with `theme: dark` / `theme: light` in the config file or `--theme dark` / `--theme light` on the command line. The light palette is meant for light backgrounds; set it explicitly if auto-detection is wrong (for example through some SSH or multiplexer setups).
+
+Every colour carries one meaning, in both palettes:
+
+| Colour | Meaning | Where |
+|--------|---------|-------|
+| violet | gitbatch itself, your selection | title bar, column and popup headers, notices, repos selected for a batch (`●`) |
+| green | success | `✓` |
+| red | error | `✗`, `?` credentials needed, `!` push rejected, warnings |
+| orange | conflict | `⚠` active or predicted merge conflicts |
+| gold | local work to push | `~` uncommitted/unpushed changes, `↖` ahead counts, the **PUSH** badge |
+| blue | incoming | `↘` behind counts, the **PULL**, **MERGE** and **REBASE** badges |
+| cyan | running | spinner, rows being worked on |
+| gray | nothing to act on | network failures, no upstream, hints |
+
+The mode badge in the bottom-left corner says which way commits travel: blue for the modes that bring commits in, gold for the one that sends yours out. The three blues differ in lightness, so they stay apart even without colour vision: the more a mode rewrites history, the darker the blue — PULL (fast-forward only) is light, MERGE is mid blue, REBASE is deep indigo.
+
+The row under the cursor is one tinted bar (violet-grey) with bold text. The text keeps its status colour, so a row doesn't change colour when you move onto it.
+
+All text colours reach at least 4.5:1 contrast (WCAG AA) on typical dark (black, `#1e1e1e`, Nord) and light (white, Solarized cream, light grey) backgrounds, and the cursor bar. The palettes are generated in OKLCH (one hue per meaning, lightness solved per theme) and checked by the test suite.
 
 gitbatch uses 24-bit colour when the terminal announces it (`COLORTERM=truecolor`, or on Windows). Otherwise, for example in macOS Terminal.app or over SSH without `COLORTERM`, it falls back to the nearest colours of the 256-colour palette. Set [`NO_COLOR`](https://no-color.org) to drop colours entirely; the cursor row is then shown in reverse video.
 
@@ -157,9 +180,9 @@ gitbatch uses 24-bit colour when the terminal announces it (`COLORTERM=truecolor
 
 Failures show per-repo with a categorized icon and color, plus the git message in the row:
 
-- **🔐 Authentication**: `?` icon (purple) — a credentials prompt opens and the operation is retried via `GIT_ASKPASS`
-- **⚠️ Conflicts**: amber — merge/rebase conflicts detected, use lazygit (`Tab`) to resolve
-- **🔄 Non-FF push**: `!` icon — a force-push confirmation dialog opens
+- **🔐 Authentication**: `?` icon (red) — a credentials prompt opens and the operation is retried via `GIT_ASKPASS`
+- **⚠️ Conflicts**: orange — merge/rebase conflicts detected, use lazygit (`Tab`) to resolve
+- **🔄 Non-FF push**: `!` icon (red) — a force-push confirmation dialog opens
 - **📡 Network**: gray — connection/timeout/unreachable-host failures
 - everything else: red with the git output inline
 
@@ -167,7 +190,7 @@ Failures show per-repo with a categorized icon and color, plus the git message i
 
 When `git pull` or `git merge` results in conflicts:
 
-1. Conflicts are highlighted with the ⚠ icon and amber color
+1. Conflicts are highlighted with the ⚠ icon and orange color
 2. The info panel (`i`) shows the working-tree state
 3. Press `Tab` to open lazygit for detailed conflict resolution
 4. After resolving in lazygit, return and press `Enter` to retry
@@ -235,7 +258,7 @@ Repos where the action failed keep their `✗` and drop out of the selection; if
 1. Start `gitbatch -d ~/projects -r 2`
 2. gitbatch fetches every repo automatically at startup; repos that can fast-forward cleanly are pre-selected (`●`) for you
 3. Mode is "Pull (FF)" by default — press `Enter` and it pulls every selected repo immediately
-4. Verify results: green `✓`, amber `⚠` for conflicts, red `✗` for FF failures
+4. Verify results: green `✓`, orange `⚠` for conflicts, red `✗` for FF failures
 5. Press `m` → "Merge" or "Rebase" for diverged branches, reselect with `Space`/`a` and retry
 
 **Feature branch cleanup**: press `W` for worktree mode, `X` to prune dead worktrees, `L` to lock/unlock, then commit and `P` to push.
@@ -260,21 +283,22 @@ Repos where the action failed keep their `✗` and drop out of the selection; if
 | Icon | Meaning |
 |------|---------|
 | ` ` (space) | Idle |
-| `●` | Selected — will run on Enter |
-| `⠋` | Working |
-| `✓` | Success |
-| `✗` | Failed (gray = network problem) |
-| `⚠` | Merge/rebase conflict |
-| `?` | Credentials needed |
-| `!` | Force-push requires confirmation |
-| `!` (muted) | Startup auto-fetch failed; `f` retries, `A` clears |
+| `●` | Selected — will run on Enter (violet) |
+| `⠋` | Working (cyan) |
+| `✓` | Success (green) |
+| `✗` | Failed (red; gray = network problem) |
+| `⚠` | Merge/rebase conflict, active or predicted (orange) |
+| `~` | Local changes — uncommitted or unpushed, safe to pull (gold) |
+| `?` | Credentials needed (red) |
+| `!` | Force-push requires confirmation (red) |
+| `!` (gray) | Startup auto-fetch failed; `f` retries, `A` clears |
 
 | Branch indicator | Meaning |
 |------------------|---------|
-| `↖ +3` | 3 commits ahead (to push) |
-| `↘ +2` | 2 commits behind (to pull) |
-| `↖+1 ↘+1` | Diverged |
-| `~` / muted gray | No upstream set |
+| `↖3` | 3 commits ahead (to push), gold |
+| `↘2` | 2 commits behind (to pull), blue |
+| `↖1 ↘1` | Diverged |
+| gray row | No upstream set |
 
 ### Pro tips
 

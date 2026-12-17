@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+use clap::ValueEnum;
 use directories::BaseDirs;
 use serde::Deserialize;
 
@@ -19,6 +20,20 @@ const MIN_REFRESH_SECS: u64 = 5;
 /// Smallest accepted non-zero `fetch_interval` (seconds): below this a
 /// periodic fetch of many repositories would hammer the remotes.
 const MIN_FETCH_SECS: u64 = 60;
+
+/// Which colour palette the TUI draws with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[clap(rename_all = "lowercase")]
+pub enum ThemeChoice {
+    /// Ask the terminal for its background colour; dark if it doesn't answer.
+    #[default]
+    Auto,
+    /// For terminals with a dark background.
+    Dark,
+    /// For terminals with a light background.
+    Light,
+}
 
 /// Written on first run. Every setting is commented out, which means "use the
 /// defaults" — so a future change of a default reaches users who never
@@ -59,6 +74,11 @@ const CONFIG_TEMPLATE: &str = "\
 # repositories that fell behind like the startup fetch does. 0 = never
 # repeat; otherwise at least 60.
 # fetch_interval: 0
+
+# Colour palette: auto (ask the terminal for its background) | dark | light.
+# Set it if auto-detection guesses wrong, e.g. over some SSH or multiplexer
+# setups. Command-line: --theme.
+# theme: auto
 ";
 
 // Unknown keys are an error, not ignored: a typo like `auto-stash:` would
@@ -75,6 +95,7 @@ pub struct FileConfig {
     pub fetch_on_start: Option<bool>,
     pub refresh_interval: Option<u64>,
     pub fetch_interval: Option<u64>,
+    pub theme: Option<ThemeChoice>,
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +113,8 @@ pub struct AppConfig {
     pub refresh_interval: Option<Duration>,
     /// Fetch every repository's remotes again this often (TUI only); `None` = never.
     pub fetch_interval: Option<Duration>,
+    /// Which palette the TUI uses (`auto` asks the terminal).
+    pub theme: ThemeChoice,
     /// Non-fatal problems found while resolving the configuration (for
     /// example a configured directory that doesn't exist) that the front-end
     /// should surface instead of silently ignoring.
@@ -131,6 +154,8 @@ impl AppConfig {
             MIN_FETCH_SECS,
         )?;
 
+        let theme = cli.theme.or(file_config.theme).unwrap_or_default();
+
         let home = BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf());
         let (directories, warnings) = resolve_directories(requested, home.as_deref());
 
@@ -151,6 +176,7 @@ impl AppConfig {
             fetch_on_start,
             refresh_interval,
             fetch_interval,
+            theme,
             warnings,
         })
     }
@@ -409,6 +435,7 @@ mod tests {
             "fetch_on_start",
             "refresh_interval",
             "fetch_interval",
+            "theme",
         ] {
             assert!(written.contains(&format!("# {key}:")), "{key} undocumented");
         }
@@ -436,6 +463,7 @@ mod tests {
                         "fetch_on_start:",
                         "refresh_interval:",
                         "fetch_interval:",
+                        "theme:",
                     ]
                     .iter()
                     .any(|key| line.starts_with(key))
@@ -453,7 +481,22 @@ mod tests {
         assert_eq!(config.fetch_on_start, Some(true));
         assert_eq!(config.refresh_interval, Some(30));
         assert_eq!(config.fetch_interval, Some(0));
+        assert_eq!(config.theme, Some(ThemeChoice::Auto));
         assert_eq!(config.paths.as_ref().map(Vec::len), Some(2));
+    }
+
+    #[test]
+    fn the_theme_setting_takes_auto_dark_or_light() {
+        for (text, expected) in [
+            ("auto", ThemeChoice::Auto),
+            ("dark", ThemeChoice::Dark),
+            ("light", ThemeChoice::Light),
+        ] {
+            let config: FileConfig = serde_saphyr::from_str(&format!("theme: {text}\n")).unwrap();
+            assert_eq!(config.theme, Some(expected), "{text}");
+        }
+        assert!(serde_saphyr::from_str::<FileConfig>("theme: solarized\n").is_err());
+        assert_eq!(ThemeChoice::default(), ThemeChoice::Auto);
     }
 
     #[test]
