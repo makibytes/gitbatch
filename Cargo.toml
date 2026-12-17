@@ -21,6 +21,9 @@ serde = { version = "1.0.229", features = ["derive"] }
 # serde-saphyr is an actively maintained pure-Rust YAML serde backend (2.x
 # stable since Oct 2026) with the same `from_str`/`to_string` surface.
 serde-saphyr = { version = "2.2.0", default-features = false, features = ["deserialize"] }
+# Asks the terminal for its background colour (OSC 11) so the TUI can pick the
+# light or dark palette; `theme:` / `--theme` override it.
+terminal-colorsaurus = "1.0.3"
 thiserror = "2.0.20"
 tokio = { version = "1.53.1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 # Already pulled in transitively by ratatui (which uses it for the same

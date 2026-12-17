@@ -2,7 +2,7 @@
 //! takes `&App`/`&mut App` (never owns state); the palette, icons and layout
 //! constants it draws with live in `theme.rs`.
 
-use std::{collections::HashMap, fmt::Write as _, path::Path, time::SystemTime};
+use std::{collections::HashMap, path::Path, time::SystemTime};
 
 use ratatui::{
     prelude::*,
@@ -14,11 +14,12 @@ use super::{
     App, ColWidths,
     state::{
         AuthPromptState, ConfirmAction, ConfirmPromptState, CredentialField, PanelKind,
-        PromptField, PromptKind, PromptState, RepoOpState, RepoView, SortMode, branch_text,
+        PromptField, PromptKind, PromptState, RepoOpState, RepoView, SortMode, branch_spans,
+        branch_text,
     },
     worktree::WtDisplayRow,
 };
-// The palette is ~80 constants; naming each import would just be noise.
+// Icons, layout constants and the palettes: ~40 names, used all over.
 #[allow(clippy::wildcard_imports)]
 use super::theme::*;
 use crate::{
@@ -30,6 +31,7 @@ use crate::{
 
 pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
+    let p = app.palette;
 
     if area.width < MIN_WIDTH || area.height < MIN_HEIGHT {
         draw_too_small(frame, area);
@@ -53,7 +55,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
     }
 
     if app.show_help {
-        draw_help_popup(frame, area, &mut app.help_scroll);
+        draw_help_popup(frame, area, p, &mut app.help_scroll);
         return;
     }
     {
@@ -67,16 +69,16 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App) {
             return;
         }
     }
-    if let Some(p) = &app.confirm_prompt {
-        draw_confirm_popup(frame, area, p);
+    if let Some(prompt) = &app.confirm_prompt {
+        draw_confirm_popup(frame, area, p, prompt);
         return;
     }
-    if let Some(p) = &app.auth_prompt {
-        draw_auth_popup(frame, area, p);
+    if let Some(prompt) = &app.auth_prompt {
+        draw_auth_popup(frame, area, p, prompt);
         return;
     }
-    if let Some(p) = &app.prompt {
-        draw_input_popup(frame, area, p, app.target_count());
+    if let Some(prompt) = &app.prompt {
+        draw_input_popup(frame, area, p, prompt, app.target_count());
     }
 }
 
@@ -84,21 +86,15 @@ fn draw_too_small(frame: &mut Frame, area: Rect) {
     let msg = Paragraph::new(format!(
         "Terminal too small  minimum {MIN_WIDTH}×{MIN_HEIGHT}"
     ))
-    .style(
-        Style::default()
-            .fg(Color::White)
-            .bg(Color::Rgb(150, 20, 20)),
-    )
+    .style(Style::default().fg(ALERT_FG).bg(ALERT_BG))
     .centered();
     frame.render_widget(msg, area);
 }
 
 fn draw_loading(frame: &mut Frame, app: &App, area: Rect) {
-    // Dark background
-    frame.render_widget(
-        Block::default().style(Style::default().bg(Color::Rgb(12, 12, 20))),
-        area,
-    );
+    let p = app.palette;
+    // Blank the table behind the box, in the terminal's own background.
+    frame.render_widget(Clear, area);
 
     let total = app.load_total.max(1);
     let done = app.load_done;
@@ -111,10 +107,10 @@ fn draw_loading(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Clear, box_area);
     frame.render_widget(
         Block::default()
-            .style(Style::default().bg(C_POPUP_BG))
+            .style(Style::default().bg(p.surface).fg(p.text))
             .borders(Borders::ALL)
             .border_type(ratatui::widgets::BorderType::Rounded)
-            .border_style(Style::default().fg(C_POPUP_BORDER)),
+            .border_style(Style::default().fg(p.popup_border)),
         box_area,
     );
 
@@ -139,28 +135,25 @@ fn draw_loading(frame: &mut Frame, app: &App, area: Rect) {
     .areas(inner);
 
     frame.render_widget(
-        Paragraph::new("  gitbatch").style(
-            Style::default()
-                .fg(C_POPUP_TITLE)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Paragraph::new("  gitbatch")
+            .style(Style::default().fg(p.accent).add_modifier(Modifier::BOLD)),
         title_area,
     );
 
     frame.render_widget(
         Paragraph::new(format!("  {spinner} Loading repositories…"))
-            .style(Style::default().fg(C_HELP_FG)),
+            .style(Style::default().fg(p.hint)),
         spin_area,
     );
 
     let gauge = Gauge::default()
         .ratio(ratio)
         .label("")
-        .gauge_style(Style::default().fg(C_GAUGE_FG).bg(C_GAUGE_BG));
+        .gauge_style(Style::default().fg(p.accent).bg(p.cursor_bg));
     frame.render_widget(gauge, bar_area);
 
     frame.render_widget(
-        Paragraph::new(format!("  {counter}")).style(Style::default().fg(C_DIM_FG)),
+        Paragraph::new(format!("  {counter}")).style(Style::default().fg(p.dim)),
         count_area,
     );
 }
@@ -181,8 +174,8 @@ fn draw_title_bar(frame: &mut Frame, app: &App, area: Rect) {
     };
 
     let base = Style::default()
-        .fg(C_TITLE_FG)
-        .bg(C_TITLE_BG)
+        .fg(TITLE_FG)
+        .bg(TITLE_BG)
         .add_modifier(Modifier::BOLD);
 
     let left = format!(" gitbatch {}", crate::version::VERSION);
@@ -217,11 +210,13 @@ fn draw_title_bar(frame: &mut Frame, app: &App, area: Rect) {
     right_parts.push(vec![Span::raw(" ?:help ")]);
 
     let total_w = area.width as usize;
-    let left_w = left.chars().count();
+    // Display width, not `chars()`: a filter with CJK or emoji in it would
+    // otherwise push the right-hand side off the bar.
+    let left_w = left.width();
     let right_w: usize = right_parts
         .iter()
         .flatten()
-        .map(|s| s.content.chars().count())
+        .map(|s| s.content.width())
         .sum::<usize>()
         + 2 * (right_parts.len() - 1);
     let gap = total_w.saturating_sub(left_w + right_w);
@@ -242,6 +237,7 @@ fn draw_title_bar(frame: &mut Frame, app: &App, area: Rect) {
 /// describes — the repo's own, or (worktree mode) that of a linked checkout —
 /// while `repo` supplies the operation state, which belongs to the owner.
 fn repo_row_visual(
+    p: &Palette,
     repo: &RepoView,
     snapshot: &RepositorySnapshot,
     display_name: &str,
@@ -256,7 +252,7 @@ fn repo_row_visual(
     let has_local = !conflict && (snapshot.branch.ahead > 0 || dirty);
     let style = repo
         .state
-        .row_style(conflict, has_local, no_upstream, selected);
+        .row_style(p, conflict, has_local, no_upstream, selected);
     let fetch_spin = repo.fetching && matches!(repo.state, RepoOpState::Idle);
     let icon = if fetch_spin {
         SPINNER[(tick / 2) as usize % SPINNER.len()]
@@ -282,9 +278,9 @@ fn repo_row_visual(
     // the name and the stash badge always take the row's.
     let repo_cell: Cell<'static> = if fetch_spin || fetch_failed {
         let marker = if fetch_spin {
-            Span::styled(icon.to_string(), Style::default().fg(Color::White))
+            Span::styled(icon.to_string(), Style::default().fg(p.working))
         } else {
-            Span::styled("!", Style::default().fg(C_NET_FG))
+            Span::styled("!", Style::default().fg(p.muted))
         };
         Cell::from(Line::from(vec![
             Span::raw(format!("{cursor_sym} ")),
@@ -314,6 +310,70 @@ fn wt_label_text(row: &WtDisplayRow, owner: Option<&RepoView>) -> String {
         (false, true) => row.wt_label.clone(),
         (false, false) => format!("{} {branch}", row.wt_label),
     }
+}
+
+/// [`wt_label_text`] with the ahead/behind counts coloured (see
+/// `branch_spans`): the same characters, so the column width and truncation
+/// work on either.
+fn wt_label_spans(row: &WtDisplayRow, owner: Option<&RepoView>, p: &Palette) -> Vec<Span<'static>> {
+    let base = Style::default();
+    let branch = match (&row.snapshot, owner) {
+        (Some(snapshot), _) => branch_spans(&snapshot.branch, base, p),
+        (None, Some(owner)) => branch_spans(&owner.snapshot.branch, base, p),
+        (None, None) => Vec::new(),
+    };
+    match (row.wt_label.is_empty(), branch.is_empty()) {
+        (true, _) => branch,
+        (false, true) => vec![Span::styled(row.wt_label.clone(), base)],
+        (false, false) => {
+            let mut spans = vec![Span::styled(format!("{} ", row.wt_label), base)];
+            spans.extend(branch);
+            spans
+        }
+    }
+}
+
+/// `spans` cut to at most `max` display cells, with an ellipsis when they
+/// don't fit — [`truncate`] for styled text. The ellipsis takes the style of
+/// the span it cuts.
+fn truncate_spans(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+    let total: usize = spans.iter().map(|span| span.content.width()).sum();
+    if total <= max {
+        return spans;
+    }
+    if max == 0 {
+        return Vec::new();
+    }
+    // Like `truncate`: no room for an ellipsis at a 1-cell budget.
+    let (budget, ellipsis) = if max == 1 {
+        (1, false)
+    } else {
+        (max - 1, true)
+    };
+    let mut out: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+    for span in spans {
+        let mut text = String::new();
+        let mut full = false;
+        for c in span.content.chars() {
+            let w = c.width().unwrap_or(0);
+            if used + w > budget {
+                full = true;
+                break;
+            }
+            text.push(c);
+            used += w;
+        }
+        if full {
+            if ellipsis {
+                text.push('…');
+            }
+            out.push(Span::styled(text, span.style));
+            return out;
+        }
+        out.push(Span::styled(text, span.style));
+    }
+    out
 }
 
 /// The repos by their own path, for pairing worktree rows with their owner.
@@ -416,6 +476,7 @@ fn compute_col_widths(app: &App, area_width: u16, inner_w: usize, in_wt: bool) -
 }
 
 fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
+    let p = app.palette;
     let inner_w = area.width.saturating_sub(2) as usize;
     let in_wt = app.worktree_mode;
 
@@ -503,10 +564,11 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 let selected = i == app.wt_list.cursor;
                 let Some(&repo) = owners.get(wt_row.repo_path.as_path()) else {
                     return Row::new([Cell::from(wt_row.display_name.clone())])
-                        .style(Style::default().fg(C_DIM_FG));
+                        .style(Style::default().fg(p.dim));
                 };
                 let snapshot = wt_row.snapshot.as_ref().unwrap_or(&repo.snapshot);
                 let (style, repo_cell, msg_text) = repo_row_visual(
+                    p,
                     repo,
                     snapshot,
                     &wt_row.display_name,
@@ -514,9 +576,10 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
                     tick,
                     repo_col_w,
                 );
-                let label = truncate(&wt_label_text(wt_row, Some(repo)), branch_col_w as usize);
+                let label =
+                    truncate_spans(wt_label_spans(wt_row, Some(repo), p), branch_col_w as usize);
                 let msg = truncate(&msg_text, msg_col_w);
-                Row::new([repo_cell, Cell::from(label), Cell::from(msg)]).style(style)
+                Row::new([repo_cell, Cell::from(Line::from(label)), Cell::from(msg)]).style(style)
             })
             .collect()
     } else {
@@ -527,6 +590,7 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
                 let i = visible_start + vi;
                 let selected = i == app.repo_list.cursor;
                 let (style, repo_cell, msg_text) = repo_row_visual(
+                    p,
                     repo,
                     &repo.snapshot,
                     &repo.snapshot.name,
@@ -535,8 +599,10 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
                     repo_col_w,
                 );
 
-                let branch_cell: Cell<'static> =
-                    Cell::from(truncate(&repo.branch_display(), branch_col_w as usize));
+                let branch_cell: Cell<'static> = Cell::from(Line::from(truncate_spans(
+                    branch_spans(&repo.snapshot.branch, Style::default(), p),
+                    branch_col_w as usize,
+                )));
 
                 // Message with horizontal scroll
                 let scrolled: String = if msg_scroll > 0 {
@@ -556,7 +622,7 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
                     cells.push(Cell::from(age).style(if selected {
                         Style::default()
                     } else {
-                        Style::default().fg(C_AGE_FG)
+                        Style::default().fg(p.dim)
                     }));
                 }
                 Row::new(cells).style(style)
@@ -564,10 +630,10 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
             .collect()
     };
 
-    let dim = Style::default().fg(C_DIM_FG);
+    let dim = Style::default().fg(p.dim);
     let mut block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(C_BORDER));
+        .border_style(Style::default().fg(p.border));
 
     if visible_start > 0 {
         block = block.title_top(Line::from(Span::styled(" more above ", dim)).centered());
@@ -596,11 +662,8 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
             header_cells.push(Cell::from("age"));
         }
         table = table.header(
-            Row::new(header_cells).style(
-                Style::default()
-                    .fg(C_HEADER_FG)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Row::new(header_cells)
+                .style(Style::default().fg(p.header).add_modifier(Modifier::BOLD)),
         );
     }
     frame.render_widget(table, area);
@@ -618,7 +681,7 @@ fn draw_repo_table(frame: &mut Frame, app: &mut App, area: Rect) {
 /// doesn't outlive the match arm that built it.
 fn fit_hint(tiers: &[&str], total_w: usize, mode_w: usize) -> String {
     for tier in tiers {
-        let right_w = tier.chars().count();
+        let right_w = tier.width();
         if total_w.saturating_sub(mode_w + right_w) >= STATUS_CENTER_FLOOR {
             return (*tier).to_string();
         }
@@ -626,74 +689,89 @@ fn fit_hint(tiers: &[&str], total_w: usize, mode_w: usize) -> String {
     tiers.last().copied().unwrap_or_default().to_string()
 }
 
-fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
-    let (mode_bg, mode_fg, mode_sym) = match app.mode {
-        Mode::Pull => (C_MODE_PULL_BG, C_MODE_LIGHT_FG, SYM_PULL),
-        Mode::Merge => (C_MODE_MERGE_BG, C_MODE_LIGHT_FG, SYM_MERGE),
-        Mode::Rebase => (C_MODE_REBASE_BG, C_MODE_LIGHT_FG, SYM_REBASE),
-        Mode::Push => (C_MODE_PUSH_BG, C_MODE_DARK_FG, SYM_PUSH),
-        Mode::Fetch => (C_MODE_FETCH_BG, C_MODE_LIGHT_FG, SYM_FETCH),
+/// The status bar's centre for the repo under the cursor: its name and
+/// branch, then what is going on, each in the colour that means it.
+fn repo_status_spans(repo: &RepoView, p: &Palette) -> Vec<Span<'static>> {
+    let painted = |text: String, color: Color| Span::styled(text, Style::default().fg(color));
+    // A finished or running operation is told in the colour of its row.
+    let state_text = |text: String| match repo.state.colour(p, false, false, false) {
+        Color::Reset => Span::raw(text),
+        color => painted(text, color),
     };
+    match &repo.state {
+        RepoOpState::Success(m) => vec![state_text(format!(" ✓ {m}"))],
+        RepoOpState::Fail { message: m, .. } => vec![state_text(format!(" ✗ {m}"))],
+        RepoOpState::Working => vec![state_text(format!(" {} working…", repo.snapshot.name))],
+        _ => {
+            let b = &repo.snapshot.branch;
+            let mut spans = vec![Span::raw(format!(" {}  {}", repo.snapshot.name, b.name))];
+            if b.no_upstream {
+                spans.push(painted("  no upstream".into(), p.muted));
+            } else {
+                if b.ahead > 0 {
+                    spans.push(painted(format!(" {ICON_AHEAD}{}", b.ahead), p.local));
+                }
+                if b.behind > 0 {
+                    spans.push(painted(format!(" {ICON_BEHIND}{}", b.behind), p.incoming));
+                }
+            }
+            let pull_conflict = b.behind > 0 && !repo.pull_safe;
+            if repo.snapshot.has_conflicts {
+                spans.push(painted("  merge conflict".into(), p.conflict));
+            } else if pull_conflict && b.ahead > 0 {
+                spans.push(painted("  conflict".into(), p.conflict));
+            } else if pull_conflict {
+                spans.push(painted("  would conflict".into(), p.conflict));
+            } else if repo.snapshot.dirty {
+                spans.push(painted("  dirty".into(), p.local));
+            }
+            if repo.snapshot.stash_count > 0 {
+                spans.push(Span::raw(format!("  {{{}}}", repo.snapshot.stash_count)));
+            }
+            // Tags are commits waiting to go out, like `↖`.
+            match repo.unpushed_tags.as_slice() {
+                [] => {}
+                [tag] => spans.push(painted(format!("  tag {tag} to push"), p.local)),
+                tags => spans.push(painted(
+                    format!("  tags {} to push", tags.join(", ")),
+                    p.local,
+                )),
+            }
+            if repo.fetch_error.is_some() {
+                spans.push(painted("  auto-fetch failed".into(), p.muted));
+            }
+            spans
+        }
+    }
+}
+
+fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let p = app.palette;
+    let mode_sym = match app.mode {
+        Mode::Pull => SYM_PULL,
+        Mode::Merge => SYM_MERGE,
+        Mode::Rebase => SYM_REBASE,
+        Mode::Push => SYM_PUSH,
+        Mode::Fetch => SYM_FETCH,
+    };
+    let chip = badge(app.mode);
 
     let mode_str = format!(" {mode_sym} {} ", app.mode.as_str().to_uppercase());
-    let mode_w = mode_str.chars().count();
+    let mode_w = mode_str.width();
 
     // An active notice (mode change, queue-all result, …) takes over the
     // center slot for its ~3s lifetime — it's the only place those messages
     // are visible at all, so it must outrank the per-repo status line.
     let notice = app.active_notice();
-    let center = if app.filter_editing {
-        format!(" /{}▏", app.filter)
+    let emphasis = Style::default().fg(p.accent).add_modifier(Modifier::BOLD);
+    let center: Vec<Span<'static>> = if app.filter_editing {
+        vec![Span::styled(format!(" /{}▏", app.filter), emphasis)]
     } else if let Some(notice) = notice {
-        format!(" {notice}")
+        vec![Span::styled(format!(" {notice}"), emphasis)]
     } else if let Some(repo) = app.current() {
-        match &repo.state {
-            RepoOpState::Success(m) => format!(" ✓ {m}"),
-            RepoOpState::Fail { message: m, .. } => format!(" ✗ {m}"),
-            RepoOpState::Working => format!(" {} working…", repo.snapshot.name),
-            _ => {
-                let b = &repo.snapshot.branch;
-                let mut s = format!(" {}  {}", repo.snapshot.name, b.name);
-                if b.no_upstream {
-                    s.push_str("  no upstream");
-                } else {
-                    if b.ahead > 0 {
-                        let _ = write!(s, " {}{}", ICON_AHEAD, b.ahead);
-                    }
-                    if b.behind > 0 {
-                        let _ = write!(s, " {}{}", ICON_BEHIND, b.behind);
-                    }
-                }
-                let pull_conflict = b.behind > 0 && !repo.pull_safe;
-                if repo.snapshot.has_conflicts {
-                    s.push_str("  merge conflict");
-                } else if pull_conflict && b.ahead > 0 {
-                    s.push_str("  conflict");
-                } else if pull_conflict {
-                    s.push_str("  would conflict");
-                } else if repo.snapshot.dirty {
-                    s.push_str("  dirty");
-                }
-                if repo.snapshot.stash_count > 0 {
-                    let _ = write!(s, "  {{{}}}", repo.snapshot.stash_count);
-                }
-                match repo.unpushed_tags.as_slice() {
-                    [] => {}
-                    [tag] => {
-                        let _ = write!(s, "  tag {tag} to push");
-                    }
-                    tags => {
-                        let _ = write!(s, "  tags {} to push", tags.join(", "));
-                    }
-                }
-                if repo.fetch_error.is_some() {
-                    s.push_str("  ⚠ auto-fetch failed");
-                }
-                s
-            }
-        }
+        repo_status_spans(repo, p)
     } else {
-        " no repositories".into()
+        vec![Span::raw(" no repositories")]
     };
 
     let total_w = area.width as usize;
@@ -793,35 +871,25 @@ fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         fit_hint(&["  m:mode ", "  m:mode ", "  ?:help "], total_w, mode_w)
     };
-    let right_w = right.chars().count();
+    // Display width, not `chars()`: a CJK or emoji repo name or commit
+    // subject is two cells per character and would push the hint off the bar.
+    let right_w = right.width();
     let center_w = total_w.saturating_sub(mode_w + right_w);
-    let center_trimmed = truncate(&center, center_w.saturating_sub(1));
-    let pad = center_w.saturating_sub(center_trimmed.chars().count() + 1);
-    let center_style = if notice.is_some() || app.filter_editing {
-        Style::default()
-            .fg(C_NOTICE_FG)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default()
-    };
+    let center = truncate_spans(center, center_w.saturating_sub(1));
+    let used: usize = center.iter().map(|span| span.content.width()).sum();
+    let pad = center_w.saturating_sub(used + 1);
 
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                &mode_str,
-                Style::default()
-                    .fg(mode_fg)
-                    .bg(mode_bg)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!("{}{}", center_trimmed, " ".repeat(pad)),
-                center_style,
-            ),
-            Span::styled(right, Style::default().fg(C_HELP_FG)),
-        ])),
-        area,
-    );
+    let mut spans = vec![Span::styled(
+        mode_str,
+        Style::default()
+            .fg(chip.fg)
+            .bg(chip.bg)
+            .add_modifier(Modifier::BOLD),
+    )];
+    spans.extend(center);
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.push(Span::styled(right, Style::default().fg(p.hint)));
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 // ── Popup helpers ─────────────────────────────────────────────────────────────
@@ -832,140 +900,150 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
     Rect::new(x, y, width.min(area.width), height.min(area.height))
 }
 
-fn popup_block(title: &str) -> Block<'_> {
+/// A popup frame. The block sets the text colour as well as the background:
+/// everything unstyled inside it (panel bodies, `git status`) then reads on
+/// the popup's own surface in either theme, rather than in the terminal's
+/// text colour, which may be the opposite of the surface.
+fn popup_block<'a>(p: &Palette, title: &str) -> Block<'a> {
     Block::default()
-        .style(Style::default().bg(C_POPUP_BG))
+        .style(Style::default().bg(p.surface).fg(p.text))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(C_POPUP_BORDER))
+        .border_style(Style::default().fg(p.popup_border))
         .title(Span::styled(
             format!(" {title} "),
-            Style::default()
-                .fg(C_POPUP_TITLE)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         ))
 }
 
-fn section_line(label: &str) -> Line<'static> {
+fn section_line(p: &Palette, label: &str) -> Line<'static> {
     Line::from(Span::styled(
         label.to_string(),
-        Style::default()
-            .fg(C_SECTION_HDR)
-            .add_modifier(Modifier::BOLD),
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
     ))
 }
 
-fn kv_line<'a>(key: &'a str, desc: &'a str) -> Line<'a> {
+fn kv_line<'a>(p: &Palette, key: &'a str, desc: &'a str) -> Line<'a> {
     Line::from(vec![
         Span::styled(
             format!("  {key:<12}"),
-            Style::default().fg(C_KEY_FG).add_modifier(Modifier::BOLD),
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(desc, Style::default().fg(Color::White)),
+        Span::styled(desc, Style::default().fg(p.hint)),
     ])
 }
 
-fn icon_kv_line(glyph: &'static str, desc: &'static str, color: Color) -> Line<'static> {
+fn icon_kv_line(
+    p: &Palette,
+    glyph: &'static str,
+    desc: &'static str,
+    color: Color,
+) -> Line<'static> {
     Line::from(vec![
         Span::styled(
             format!("  {glyph:<12}"),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(desc, Style::default().fg(Color::White)),
+        Span::styled(desc, Style::default().fg(p.hint)),
     ])
 }
 
-fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
+fn draw_help_popup(frame: &mut Frame, area: Rect, p: &Palette, scroll: &mut usize) {
     let left_lines = vec![
-        section_line("Navigation"),
-        kv_line("j/k ↑↓", "move cursor"),
-        kv_line("< / >", "top / bottom"),
-        kv_line(", / .", "page up / down"),
-        kv_line("h/l ← →", "scroll message"),
-        kv_line("R", "refresh now"),
-        kv_line("/", "filter repos (Esc clears)"),
+        section_line(p, "Navigation"),
+        kv_line(p, "j/k ↑↓", "move cursor"),
+        kv_line(p, "< / >", "top / bottom"),
+        kv_line(p, ", / .", "page up / down"),
+        kv_line(p, "h/l ← →", "scroll message"),
+        kv_line(p, "R", "refresh now"),
+        kv_line(p, "/", "filter repos (Esc clears)"),
         Line::from(""),
-        section_line("Git"),
-        kv_line("f", "fetch"),
-        kv_line("p", "pull"),
-        kv_line("P", "push"),
-        kv_line("m", "cycle mode"),
+        section_line(p, "Git"),
+        kv_line(p, "f", "fetch"),
+        kv_line(p, "p", "pull"),
+        kv_line(p, "P", "push"),
+        kv_line(p, "m", "cycle mode"),
         Line::from(""),
-        section_line("Local"),
-        kv_line("c", "commit"),
-        kv_line("n / T", "new branch / new tag"),
-        kv_line("u", "set upstream"),
-        kv_line("U", "reset to upstream"),
-        kv_line("s / g / d", "stash / pop / drop"),
+        section_line(p, "Local"),
+        kv_line(p, "c", "commit"),
+        kv_line(p, "n / T", "new branch / new tag"),
+        kv_line(p, "u", "set upstream"),
+        kv_line(p, "U", "reset to upstream"),
+        kv_line(p, "s / g / d", "stash / pop / drop"),
         Line::from(""),
-        section_line("Worktrees"),
-        kv_line("W", "toggle worktree view"),
-        kv_line("n / d", "new / remove"),
-        kv_line("L / X", "lock / prune"),
+        section_line(p, "Worktrees"),
+        kv_line(p, "W", "toggle worktree view"),
+        kv_line(p, "n / d", "new / remove"),
+        kv_line(p, "L / X", "lock / prune"),
     ];
 
     let right_lines = vec![
-        section_line("Batch (select to apply to all)"),
-        kv_line("Space", "select / deselect repo"),
-        kv_line("Shift+↑/↓", "select a range"),
-        kv_line("a / A", "select all / clear all"),
-        kv_line("Enter", "run mode on selection"),
-        kv_line("", "(push to >1 repo confirms"),
-        kv_line("", "first; other modes don't)"),
-        kv_line("", "all actions apply to the"),
-        kv_line("", "selection when non-empty"),
-        section_line("Panels"),
-        kv_line("b", "branches"),
-        kv_line("i", "info (git status)"),
-        kv_line("v", "commits"),
-        kv_line("q / Esc", "close panel"),
+        section_line(p, "Batch (select to apply to all)"),
+        kv_line(p, "Space", "select / deselect repo"),
+        kv_line(p, "Shift+↑/↓", "select a range"),
+        kv_line(p, "a / A", "select all / clear all"),
+        kv_line(p, "Enter", "run mode on selection"),
+        kv_line(p, "", "(push to >1 repo confirms"),
+        kv_line(p, "", "first; other modes don't)"),
+        kv_line(p, "", "all actions apply to the"),
+        kv_line(p, "", "selection when non-empty"),
+        section_line(p, "Panels"),
+        kv_line(p, "b", "branches"),
+        kv_line(p, "i", "info (git status)"),
+        kv_line(p, "v", "commits"),
+        kv_line(p, "q / Esc", "close panel"),
         Line::from(""),
-        section_line("Other"),
-        kv_line("t", "toggle sort"),
-        kv_line("TAB", "lazygit"),
-        kv_line("q / Ctrl+C", "quit"),
+        section_line(p, "Other"),
+        kv_line(p, "t", "toggle sort"),
+        kv_line(p, "TAB", "lazygit"),
+        kv_line(p, "q / Ctrl+C", "quit"),
     ];
 
-    // Status icons legend — full-width section below the keybindings.
+    // Status icons legend — full-width section below the keybindings. Every
+    // colour comes from the palette token the rows are drawn with, so the
+    // legend can't say something the table doesn't do.
     let icon_lines = vec![
-        section_line("Status Icons"),
+        section_line(p, "Status Icons"),
         icon_kv_line(
+            p,
             ICON_CONFLICT,
             "conflict — active merge conflict, or pull would create conflicts",
-            C_CONFLICT_FG,
+            p.conflict,
         ),
         icon_kv_line(
+            p,
             ICON_LOCAL,
             "local — uncommitted/unpushed changes, safe to pull",
-            C_LOCAL_FG,
+            p.local,
         ),
+        icon_kv_line(p, ICON_AHEAD, "ahead — commits to push", p.local),
+        icon_kv_line(p, ICON_BEHIND, "behind — commits to pull", p.incoming),
         icon_kv_line(
-            ICON_AHEAD,
-            "ahead — branch is ahead of its remote",
-            C_AHEAD_FG,
-        ),
-        icon_kv_line(
-            ICON_BEHIND,
-            "behind — branch is behind its remote",
-            C_BEHIND_FG,
-        ),
-        icon_kv_line(
+            p,
             ICON_QUEUED,
             "selected — included in the batch selection",
-            C_QUEUED_FG,
+            p.accent,
         ),
-        icon_kv_line(ICON_SUCCESS, "ok — last operation succeeded", C_SUCCESS_FG),
+        icon_kv_line(p, ICON_SUCCESS, "ok — last operation succeeded", p.ok),
         icon_kv_line(
+            p,
             ICON_FAIL,
             "failed — last operation failed (gray: network error)",
-            C_FAIL_FG,
+            p.error,
         ),
         icon_kv_line(
+            p,
             "?  /  !",
             "failed — credentials needed / push rejected (non-FF)",
-            C_CREDS_FG,
+            p.error,
         ),
-        icon_kv_line("{N}", "stash — repo has N stashed changesets", Color::White),
+        icon_kv_line(
+            p,
+            "!",
+            "gray: startup auto-fetch failed — f retries, A clears",
+            p.muted,
+        ),
+        icon_kv_line(p, "{N}", "stash — repo has N stashed changesets", p.text),
     ];
 
     // Sized from the content, so adding a key can never clip the legend.
@@ -978,7 +1056,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
     let popup_area = centered_rect(popup_w, popup_h, area);
 
     frame.render_widget(Clear, popup_area);
-    frame.render_widget(popup_block("Help"), popup_area);
+    frame.render_widget(popup_block(p, "Help"), popup_area);
 
     let inner = popup_area.inner(Margin {
         horizontal: 2,
@@ -1014,7 +1092,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
     let start = *scroll;
     let end = (start + visible).min(flat.len());
 
-    let dim = Style::default().fg(C_DIM_FG);
+    let dim = Style::default().fg(p.dim);
     let mut lines: Vec<Line> = Vec::with_capacity(visible);
     if start > 0 {
         lines.push(Line::from(Span::styled("  ↑ more above (k)", dim)));
@@ -1030,6 +1108,7 @@ fn draw_help_popup(frame: &mut Frame, area: Rect, scroll: &mut usize) {
 }
 
 fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &str) {
+    let p = app.palette;
     let Some(panel) = app.panel.as_ref() else {
         return;
     };
@@ -1042,7 +1121,7 @@ fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &
     let popup_area = centered_rect(popup_w, popup_h, area);
 
     frame.render_widget(Clear, popup_area);
-    frame.render_widget(popup_block(&panel.title), popup_area);
+    frame.render_widget(popup_block(p, &panel.title), popup_area);
 
     let inner = popup_area.inner(Margin {
         horizontal: 1,
@@ -1052,9 +1131,7 @@ fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &
     frame.render_widget(
         Paragraph::new(Span::styled(
             repo_header,
-            Style::default()
-                .fg(C_BRANCH_CUR)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         )),
         Rect { height: 1, ..inner },
     );
@@ -1062,28 +1139,28 @@ fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &
     // Hint line
     let hint = match panel.kind {
         PanelKind::Branches => Line::from(vec![
-            key_span("j/k"),
-            plain(" navigate  "),
-            key_span("space/c"),
-            plain(" checkout  "),
-            key_span("n"),
-            plain(" new  "),
-            key_span("d"),
-            plain(" delete  "),
-            key_span("D"),
-            plain(" force-del  "),
-            key_span("Esc"),
-            plain(" close"),
+            key_span(p, "j/k"),
+            plain(p, " navigate  "),
+            key_span(p, "space/c"),
+            plain(p, " checkout  "),
+            key_span(p, "n"),
+            plain(p, " new  "),
+            key_span(p, "d"),
+            plain(p, " delete  "),
+            key_span(p, "D"),
+            plain(p, " force-del  "),
+            key_span(p, "Esc"),
+            plain(p, " close"),
         ]),
         _ => Line::from(vec![
-            key_span("j/k"),
-            plain(" scroll  "),
-            key_span("Esc"),
-            plain(" close"),
+            key_span(p, "j/k"),
+            plain(p, " scroll  "),
+            key_span(p, "Esc"),
+            plain(p, " close"),
         ]),
     };
     frame.render_widget(
-        Paragraph::new(hint).style(Style::default().fg(C_HELP_FG)),
+        Paragraph::new(hint).style(Style::default().fg(p.hint)),
         Rect {
             y: inner.y + 1,
             height: 1,
@@ -1109,7 +1186,7 @@ fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &
     if start > 0 {
         lines.push(Line::from(Span::styled(
             "  ↑ more above",
-            Style::default().fg(C_DIM_FG),
+            Style::default().fg(p.dim),
         )));
     }
     // The cursor row is drawn with a `▶ ` prefix; leave the same gutter on
@@ -1121,16 +1198,16 @@ fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &
             lines.push(Line::from(Span::styled(
                 format!("▶ {line}"),
                 Style::default()
-                    .fg(Color::White)
-                    .bg(C_SEL_DEFAULT_BG)
+                    .fg(p.text)
+                    .bg(p.cursor_bg)
                     .add_modifier(Modifier::BOLD),
             )));
-        } else if line.trim_start().starts_with('*') {
+        } else if panel.kind == PanelKind::Branches && line.trim_start().starts_with('*') {
+            // The checked-out branch. (Not in the commit log, where every
+            // line of a linear history starts with the graph's `*`.)
             lines.push(Line::from(Span::styled(
                 format!("{gutter}{line}"),
-                Style::default()
-                    .fg(C_BRANCH_CUR)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             )));
         } else {
             lines.push(Line::from(format!("{gutter}{line}")));
@@ -1139,20 +1216,20 @@ fn draw_panel_popup(frame: &mut Frame, area: Rect, app: &mut App, repo_header: &
     if end < panel.lines.len() {
         lines.push(Line::from(Span::styled(
             "  ↓ more below",
-            Style::default().fg(C_DIM_FG),
+            Style::default().fg(p.dim),
         )));
     }
 
     frame.render_widget(Paragraph::new(lines), body);
 }
 
-fn draw_confirm_popup(frame: &mut Frame, area: Rect, prompt: &ConfirmPromptState) {
+fn draw_confirm_popup(frame: &mut Frame, area: Rect, p: &Palette, prompt: &ConfirmPromptState) {
     let popup_w = 60u16.min(area.width.saturating_sub(4));
     let popup_h = 8u16;
     let popup_area = centered_rect(popup_w, popup_h, area);
 
     frame.render_widget(Clear, popup_area);
-    frame.render_widget(popup_block(prompt.title), popup_area);
+    frame.render_widget(popup_block(p, prompt.title), popup_area);
 
     let inner = popup_area.inner(Margin {
         horizontal: 2,
@@ -1162,40 +1239,38 @@ fn draw_confirm_popup(frame: &mut Frame, area: Rect, prompt: &ConfirmPromptState
     let lines = vec![
         Line::from(Span::styled(
             prompt.subject.as_str(),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(p.text).add_modifier(Modifier::BOLD),
         )),
         Line::from(""),
         Line::from(Span::styled(
             prompt.warning.as_str(),
-            Style::default().fg(C_FAIL_FG),
+            Style::default().fg(p.error),
         )),
         Line::from(""),
         {
-            let mut hint = vec![key_span("y / Enter")];
+            let mut hint = vec![key_span(p, "y / Enter")];
             if matches!(prompt.action, ConfirmAction::ResetToUpstream { .. }) {
-                hint.push(plain("  mixed reset    "));
-                hint.push(key_span("H"));
-                hint.push(plain("  hard reset    "));
+                hint.push(plain(p, "  mixed reset    "));
+                hint.push(key_span(p, "H"));
+                hint.push(plain(p, "  hard reset    "));
             } else {
-                hint.push(plain("  confirm    "));
+                hint.push(plain(p, "  confirm    "));
             }
-            hint.push(key_span("n / Esc"));
-            hint.push(plain("  cancel"));
+            hint.push(key_span(p, "n / Esc"));
+            hint.push(plain(p, "  cancel"));
             Line::from(hint)
         },
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_auth_popup(frame: &mut Frame, area: Rect, prompt: &AuthPromptState) {
+fn draw_auth_popup(frame: &mut Frame, area: Rect, p: &Palette, prompt: &AuthPromptState) {
     let popup_w = 58u16.min(area.width.saturating_sub(4));
     let popup_h = 11u16;
     let popup_area = centered_rect(popup_w, popup_h, area);
 
     frame.render_widget(Clear, popup_area);
-    frame.render_widget(popup_block("Credentials Required"), popup_area);
+    frame.render_widget(popup_block(p, "Credentials Required"), popup_area);
 
     let inner = popup_area.inner(Margin {
         horizontal: 2,
@@ -1203,10 +1278,8 @@ fn draw_auth_popup(frame: &mut Frame, area: Rect, prompt: &AuthPromptState) {
     });
     let repo = prompt.repo_name.as_deref().unwrap_or("?");
 
-    let active = Style::default()
-        .fg(Color::White)
-        .add_modifier(Modifier::BOLD);
-    let inactive = Style::default().fg(C_HELP_FG);
+    let active = Style::default().fg(p.text).add_modifier(Modifier::BOLD);
+    let inactive = Style::default().fg(p.hint);
 
     let user_style = if prompt.field == CredentialField::Username {
         active
@@ -1232,37 +1305,41 @@ fn draw_auth_popup(frame: &mut Frame, area: Rect, prompt: &AuthPromptState) {
 
     let lines = vec![
         Line::from(vec![
-            Span::styled("Repository: ", Style::default().fg(C_HELP_FG)),
+            Span::styled("Repository: ", Style::default().fg(p.hint)),
             Span::styled(
                 repo,
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
+                Style::default().fg(p.text).add_modifier(Modifier::BOLD),
             ),
         ]),
         Line::from(""),
         Line::from(vec![
-            Span::styled("  Username  ", Style::default().fg(C_HELP_FG)),
+            Span::styled("  Username  ", Style::default().fg(p.hint)),
             Span::styled(&user_val, user_style),
         ]),
         Line::from(vec![
-            Span::styled("  Password  ", Style::default().fg(C_HELP_FG)),
+            Span::styled("  Password  ", Style::default().fg(p.hint)),
             Span::styled(&pass_val, pass_style),
         ]),
         Line::from(""),
         Line::from(vec![
-            key_span("Tab"),
-            plain(" switch  "),
-            key_span("Enter"),
-            plain(" submit  "),
-            key_span("Esc"),
-            plain(" cancel"),
+            key_span(p, "Tab"),
+            plain(p, " switch  "),
+            key_span(p, "Enter"),
+            plain(p, " submit  "),
+            key_span(p, "Esc"),
+            plain(p, " cancel"),
         ]),
     ];
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_count: usize) {
+fn draw_input_popup(
+    frame: &mut Frame,
+    area: Rect,
+    p: &Palette,
+    prompt: &PromptState,
+    target_count: usize,
+) {
     let has_description = prompt.kind.has_description();
     let popup_w = 64u16.min(area.width.saturating_sub(4));
     let popup_h = if has_description { 14u16 } else { 7u16 };
@@ -1274,16 +1351,14 @@ fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_
     } else {
         prompt.kind.title().to_string()
     };
-    frame.render_widget(popup_block(&title), popup_area);
+    frame.render_widget(popup_block(p, &title), popup_area);
 
     let inner = popup_area.inner(Margin {
         horizontal: 2,
         vertical: 1,
     });
-    let active = Style::default()
-        .fg(Color::White)
-        .add_modifier(Modifier::BOLD);
-    let inactive = Style::default().fg(C_HELP_FG);
+    let active = Style::default().fg(p.text).add_modifier(Modifier::BOLD);
+    let inactive = Style::default().fg(p.hint);
 
     if has_description {
         let is_tag = prompt.kind == PromptKind::Tag;
@@ -1293,7 +1368,7 @@ fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_
         // A lightweight tag has no message: the description is shown but
         // greyed out, and keeps its text for when the box is unchecked.
         let desc_style = if prompt.lightweight {
-            Style::default().fg(C_DIM_FG)
+            Style::default().fg(p.dim)
         } else {
             style_of(PromptField::Description)
         };
@@ -1323,7 +1398,7 @@ fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_
             }
         };
 
-        let section = Style::default().fg(C_SECTION_HDR);
+        let section = Style::default().fg(p.accent);
         let first_label = if is_tag {
             "Tag name:    "
         } else {
@@ -1335,10 +1410,7 @@ fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_
         ];
         subj_line.extend(subj_spans);
         let error_line = match prompt.error {
-            Some(e) => Line::from(Span::styled(
-                format!("  {e}"),
-                Style::default().fg(C_FAIL_FG),
-            )),
+            Some(e) => Line::from(Span::styled(format!("  {e}"), Style::default().fg(p.error))),
             None => Line::from(""),
         };
         let desc_header = if prompt.lightweight {
@@ -1397,7 +1469,7 @@ fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_
         };
         lines.push(Line::from(
             hint.iter()
-                .flat_map(|(key, text)| [key_span(key), plain(text)])
+                .flat_map(|(key, text)| [key_span(p, key), plain(p, text)])
                 .collect::<Vec<_>>(),
         ));
         frame.render_widget(Paragraph::new(lines), inner);
@@ -1405,26 +1477,26 @@ fn draw_input_popup(frame: &mut Frame, area: Rect, prompt: &PromptState, target_
         let mut input_line = vec![Span::styled("> ", active)];
         input_line.extend(cursor_spans(&prompt.input, prompt.cursor, active));
         let error_line = match prompt.error {
-            Some(e) => Line::from(Span::styled(e, Style::default().fg(C_FAIL_FG))),
+            Some(e) => Line::from(Span::styled(e, Style::default().fg(p.error))),
             None => Line::from(""),
         };
         let lines = vec![
             Line::from(Span::styled(
                 prompt.kind.label(),
-                Style::default().fg(C_SECTION_HDR),
+                Style::default().fg(p.accent),
             )),
             Line::from(Span::styled(
                 "─".repeat(inner.width as usize),
-                Style::default().fg(C_BORDER),
+                Style::default().fg(p.border),
             )),
             Line::from(""),
             Line::from(input_line),
             error_line,
             Line::from(vec![
-                key_span("Enter"),
-                plain(" confirm  "),
-                key_span("Esc"),
-                plain(" cancel"),
+                key_span(p, "Enter"),
+                plain(p, " confirm  "),
+                key_span(p, "Esc"),
+                plain(p, " cancel"),
             ]),
         ];
         frame.render_widget(Paragraph::new(lines), inner);
@@ -1451,15 +1523,13 @@ fn cursor_spans(input: &str, cursor: usize, style: Style) -> Vec<Span<'static>> 
 
 // ── Style helpers ─────────────────────────────────────────────────────────────
 
-fn key_span(s: &str) -> Span<'_> {
-    Span::styled(
-        s,
-        Style::default().fg(C_KEY_FG).add_modifier(Modifier::BOLD),
-    )
+/// A key name in a hint line: bold text, against the dimmer `plain` words.
+fn key_span<'a>(p: &Palette, s: &'a str) -> Span<'a> {
+    Span::styled(s, Style::default().fg(p.text).add_modifier(Modifier::BOLD))
 }
 
-fn plain(s: &str) -> Span<'_> {
-    Span::styled(s, Style::default().fg(C_HELP_FG))
+fn plain<'a>(p: &Palette, s: &'a str) -> Span<'a> {
+    Span::styled(s, Style::default().fg(p.hint))
 }
 
 /// `now` is threaded in rather than read here with `SystemTime::now()`: this
@@ -2063,7 +2133,17 @@ mod tests {
     /// The cell that shows `needle` (its first character) on the row
     /// containing `row_marker`.
     fn cell_of(app: &mut App, row_marker: &str, needle: &str) -> ratatui::buffer::Cell {
-        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        cell_in(app, (100, 12), row_marker, needle)
+    }
+
+    /// [`cell_of`] on a `width`×`height` terminal.
+    fn cell_in(
+        app: &mut App,
+        (width, height): (u16, u16),
+        row_marker: &str,
+        needle: &str,
+    ) -> ratatui::buffer::Cell {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, app)).unwrap();
         let buffer = terminal.backend().buffer().clone();
         for y in 0..buffer.area.height {
@@ -2082,16 +2162,25 @@ mod tests {
     }
 
     #[test]
-    fn column_headers_are_bold_in_the_title_bars_purple() {
-        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+    fn column_headers_are_bold_in_the_themes_header_colour() {
+        for palette in [&DARK, &LIGHT] {
+            let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+            app.palette = palette;
 
-        for label in ["repo", "branch", "message"] {
-            let cell = cell_of(&mut app, "message", label);
-            assert_eq!(cell.fg, C_TITLE_BG, "{label}");
-            assert!(cell.modifier.contains(Modifier::BOLD), "{label} is bold");
+            for label in ["repo", "branch", "message"] {
+                let cell = cell_of(&mut app, "message", label);
+                assert_eq!(cell.fg, palette.header, "{label}");
+                assert!(cell.modifier.contains(Modifier::BOLD), "{label} is bold");
+            }
+            // Only the text is coloured: the header has no bar behind it.
+            assert_eq!(cell_of(&mut app, "message", "repo").bg, Color::Reset);
         }
-        // Only the text takes the purple: the header has no bar behind it.
-        assert_eq!(cell_of(&mut app, "message", "repo").bg, Color::Reset);
+    }
+
+    #[test]
+    fn the_header_is_the_title_bars_purple_on_light_terminals_and_lighter_on_dark_ones() {
+        assert_eq!(LIGHT.header, TITLE_BG);
+        assert_ne!(DARK.header, TITLE_BG, "that purple is unreadable on black");
     }
 
     #[test]
@@ -2102,7 +2191,7 @@ mod tests {
 
         let cell = cell_of(&mut app, "message", "wor"); // the label is cut to fit
 
-        assert_eq!(cell.fg, C_TITLE_BG);
+        assert_eq!(cell.fg, DARK.header);
         assert!(cell.modifier.contains(Modifier::BOLD));
     }
 
@@ -2151,5 +2240,378 @@ mod tests {
         for needle in ["Drop Stash?", "3 repos", "cannot be undone"] {
             assert!(text.contains(needle), "{needle} missing:\n{text}");
         }
+    }
+
+    // ── Theme: colours that mean something ────────────────────────────────
+
+    fn failed(kind: crate::tui::state::FailKind) -> RepoOpState {
+        RepoOpState::Fail {
+            message: "boom".into(),
+            kind,
+        }
+    }
+
+    /// An app whose cursor row (`alpha`) is in `state`, with a second repo so
+    /// that the cursor can also be moved off it.
+    fn app_in_state(state: RepoOpState, palette: &'static Palette) -> App {
+        let mut alpha = repo("alpha", "main", 0, 0);
+        alpha.state = state;
+        let mut app = app_with(vec![alpha, repo("beta", "main", 0, 0)]);
+        app.palette = palette;
+        app
+    }
+
+    #[test]
+    fn the_cursor_row_is_a_tinted_bar_that_keeps_the_rows_status_colour() {
+        use crate::tui::state::FailKind;
+
+        for palette in [&DARK, &LIGHT] {
+            for (state, colour) in [
+                (failed(FailKind::Generic), palette.error),
+                (failed(FailKind::Credentials), palette.error),
+                (failed(FailKind::ForcePush), palette.error),
+                (failed(FailKind::Conflict), palette.conflict),
+                // Used to turn into a red bar under the cursor.
+                (failed(FailKind::Network), palette.muted),
+                (RepoOpState::Success("ok".into()), palette.ok),
+                (RepoOpState::Working, palette.working),
+            ] {
+                let mut app = app_in_state(state, palette);
+                let on_cursor = cell_of(&mut app, "alp", "alp");
+                assert_eq!(on_cursor.fg, colour);
+                assert_eq!(on_cursor.bg, palette.cursor_bg);
+                assert!(on_cursor.modifier.contains(Modifier::BOLD));
+
+                // Off the cursor: same colour, no bar, not bold.
+                app.repo_list.cursor = 1;
+                let off_cursor = cell_of(&mut app, "alp", "alp");
+                assert_eq!(off_cursor.fg, colour);
+                assert_eq!(off_cursor.bg, Color::Reset);
+                assert!(!off_cursor.modifier.contains(Modifier::BOLD));
+            }
+        }
+    }
+
+    #[test]
+    fn the_cursor_bar_is_the_same_whatever_state_the_row_is_in() {
+        let bg = |state| cell_of(&mut app_in_state(state, &DARK), "alp", "alp").bg;
+        let idle = bg(RepoOpState::Idle);
+        assert_eq!(idle, DARK.cursor_bg);
+        assert_eq!(bg(RepoOpState::Success("ok".into())), idle);
+        assert_eq!(bg(failed(crate::tui::state::FailKind::Generic)), idle);
+    }
+
+    #[test]
+    fn ahead_and_behind_counts_are_coloured_by_direction_on_every_row() {
+        for palette in [&DARK, &LIGHT] {
+            let mut app = app_with(vec![
+                repo("alpha", "main", 2, 3),
+                repo("beta", "main", 0, 0),
+            ]);
+            app.palette = palette;
+            // On the cursor row and off it.
+            for cursor in [0, 1] {
+                app.repo_list.cursor = cursor;
+                assert_eq!(fg_of(&mut app, "alp", "↖2"), palette.local);
+                assert_eq!(fg_of(&mut app, "alp", "↘3"), palette.incoming);
+                // The name keeps the row's own colour: only the counts are
+                // painted by direction.
+                assert_eq!(
+                    fg_of(&mut app, "alp", "main"),
+                    fg_of(&mut app, "alp", "alp")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn worktree_rows_colour_their_counts_too() {
+        let mut app = app_with(vec![repo("alpha", "main", 1, 4)]);
+        app.worktree_mode = true;
+        app.wt_rows = vec![worktree_row("alpha", "", "alpha", None)];
+        app.repo_list.cursor = 0;
+
+        assert_eq!(fg_of(&mut app, "message", "worktree"), DARK.header);
+        // The label is cut to its column, so look for the counts' arrows.
+        let rows = render(&mut app, 100, 12);
+        assert!(rows.iter().any(|row| row.contains("↖1")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_fetch_spinner_is_visible_on_a_light_terminal() {
+        let mut spinning = repo("alpha", "main", 0, 0);
+        spinning.fetching = true;
+        let mut app = app_with(vec![spinning, repo("beta", "main", 0, 0)]);
+        app.palette = &LIGHT;
+        app.repo_list.cursor = 1;
+
+        // It used to be hard-coded white: invisible on a white terminal.
+        assert_eq!(fg_of(&mut app, "alpha", SPINNER[0]), LIGHT.working);
+    }
+
+    #[test]
+    fn the_failed_fetch_mark_is_muted() {
+        let mut stale = repo("alpha", "main", 0, 0);
+        stale.fetch_error = Some("no route".into());
+        let mut app = app_with(vec![stale, repo("beta", "main", 0, 0)]);
+        app.repo_list.cursor = 1;
+
+        assert_eq!(fg_of(&mut app, "alpha", "!"), DARK.muted);
+    }
+
+    #[test]
+    fn panel_text_is_readable_on_a_light_popup() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        app.palette = &LIGHT;
+        app.panel = Some(PanelState::new_text(
+            PanelKind::Info,
+            "Info".into(),
+            "## main...origin/main\n M src/lib.rs",
+        ));
+
+        // Plain text in a panel used to take the terminal's own text colour
+        // on a near-black popup — black on black in a light terminal.
+        let cell = cell_of(&mut app, "src/lib.rs", "src/lib.rs");
+        assert_eq!(cell.fg, LIGHT.text);
+        assert_eq!(cell.bg, LIGHT.surface);
+    }
+
+    #[test]
+    fn popups_and_the_help_follow_the_theme() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        for palette in [&DARK, &LIGHT] {
+            app.palette = palette;
+            app.show_help = true;
+            let key = cell_of(&mut app, "move cursor", "j/k");
+            assert_eq!(key.fg, palette.text);
+            assert!(key.modifier.contains(Modifier::BOLD));
+            assert_eq!(key.bg, palette.surface);
+            assert_eq!(cell_of(&mut app, "move cursor", "move").fg, palette.hint);
+            app.show_help = false;
+
+            app.confirm_prompt = Some(ConfirmPromptState {
+                title: "Drop Stash?",
+                subject: "3 repos".into(),
+                warning: "cannot be undone".into(),
+                action: ConfirmAction::StashDrop { paths: Vec::new() },
+            });
+            let warning = cell_of(&mut app, "cannot be undone", "cannot");
+            assert_eq!((warning.fg, warning.bg), (palette.error, palette.surface));
+            app.confirm_prompt = None;
+        }
+    }
+
+    #[test]
+    fn the_loading_screen_paints_no_fixed_background() {
+        let mut app = app_with(vec![]);
+        app.loading = true;
+        app.load_total = 3;
+        app.palette = &LIGHT;
+
+        // A corner, outside the box: the terminal's own background.
+        let corner = cell_of(&mut app, "Loading repositories", "Loading");
+        assert_eq!(corner.bg, LIGHT.surface, "inside the box");
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(0, 0)].bg, Color::Reset);
+    }
+
+    #[test]
+    fn the_legend_paints_each_symbol_in_the_colour_of_the_row_it_describes() {
+        use crate::tui::state::FailKind;
+
+        for palette in [&DARK, &LIGHT] {
+            let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+            app.palette = palette;
+            app.show_help = true;
+            // A terminal tall enough for the two-column layout with the legend.
+            let in_legend = |app: &mut App, symbol: &str, words: &str| {
+                cell_in(app, (100, 44), words, symbol).fg
+            };
+            let colour = |state: RepoOpState, conflict, has_local, no_upstream| {
+                state.colour(palette, conflict, has_local, no_upstream)
+            };
+
+            // (symbol, a word on its legend line, the row state it describes)
+            let cases = [
+                (
+                    "⚠",
+                    "conflict —",
+                    colour(RepoOpState::Idle, true, false, false),
+                ),
+                (
+                    "~",
+                    "local —",
+                    colour(RepoOpState::Idle, false, true, false),
+                ),
+                (
+                    "●",
+                    "selected —",
+                    colour(
+                        RepoOpState::Queued(crate::tui::state::QueueOrigin::User),
+                        false,
+                        false,
+                        false,
+                    ),
+                ),
+                (
+                    "✓",
+                    "ok —",
+                    colour(RepoOpState::Success(String::new()), false, false, false),
+                ),
+                (
+                    "✗",
+                    "last operation failed",
+                    colour(failed(FailKind::Generic), false, false, false),
+                ),
+                (
+                    "?",
+                    "credentials needed",
+                    colour(failed(FailKind::Credentials), false, false, false),
+                ),
+                ("!", "gray: startup", palette.muted),
+            ];
+            for (symbol, words, expected) in cases {
+                assert_eq!(in_legend(&mut app, symbol, words), expected, "{symbol}");
+            }
+            // `↖`/`↘` are the colours the table draws counts in.
+            assert_eq!(in_legend(&mut app, "↖", "commits to push"), palette.local);
+            assert_eq!(
+                in_legend(&mut app, "↘", "commits to pull"),
+                palette.incoming
+            );
+        }
+    }
+
+    #[test]
+    fn the_mode_badge_says_which_way_commits_travel() {
+        let chip_of = |mode| {
+            let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+            app.mode = mode;
+            let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            let cell = terminal.backend().buffer()[(1, 11)].clone();
+            (cell.bg, cell.fg)
+        };
+        for mode in [Mode::Pull, Mode::Merge, Mode::Rebase, Mode::Push] {
+            let chip = badge(mode);
+            assert_eq!(chip_of(mode), (chip.bg, chip.fg), "{mode}");
+        }
+        let blues = [Mode::Pull, Mode::Merge, Mode::Rebase].map(|mode| chip_of(mode).0);
+        assert!(blues[0] != blues[1] && blues[1] != blues[2] && blues[0] != blues[2]);
+    }
+
+    #[test]
+    fn the_status_bar_colours_what_it_says_about_the_repo() {
+        let mut busy = repo("alpha", "main", 2, 3);
+        busy.snapshot.dirty = true;
+        busy.snapshot.has_conflicts = true;
+        busy.unpushed_tags = vec!["v1".into()];
+        let mut app = app_with(vec![busy]);
+
+        let bar = |app: &mut App, needle: &str| {
+            let mut terminal = Terminal::new(TestBackend::new(140, 12)).unwrap();
+            terminal.draw(|frame| draw(frame, app)).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            let text: String = (0..140).map(|x| buffer[(x, 11)].symbol()).collect();
+            let x = text
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {text}"));
+            buffer[(text[..x].chars().count() as u16, 11)].fg
+        };
+        assert_eq!(bar(&mut app, "↖2"), DARK.local);
+        assert_eq!(bar(&mut app, "↘3"), DARK.incoming);
+        assert_eq!(bar(&mut app, "merge conflict"), DARK.conflict);
+        assert_eq!(bar(&mut app, "tag v1 to push"), DARK.local);
+    }
+
+    #[test]
+    fn a_wide_character_status_never_pushes_the_key_hint_off_the_bar() {
+        let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+        // Two terminal cells per character: counted per `char`, this line
+        // looked half as wide as it is and shoved the hint past the edge.
+        app.repos[0].state = RepoOpState::Fail {
+            message: "推送被拒绝，远程分支已经更新".repeat(4),
+            kind: crate::tui::state::FailKind::Generic,
+        };
+
+        for width in [60, 80, 100] {
+            let rows = render(&mut app, width, 12);
+            let bar = rows.last().unwrap();
+            assert!(
+                bar.contains("Esc:clear") || bar.contains("Esc"),
+                "{width}: {bar}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_wide_character_filter_keeps_the_title_bars_right_side_on_screen() {
+        let mut app = app_with(vec![repo("日本語リポジトリ", "main", 0, 0)]);
+        app.filter = "日本語".into();
+
+        let title = &render(&mut app, 60, 12)[0];
+
+        assert!(title.contains("?:help"), "{title}");
+    }
+
+    #[test]
+    fn truncating_styled_text_cuts_by_display_width_and_keeps_the_styles() {
+        let red = Style::default().fg(Color::Red);
+        let spans = || {
+            vec![
+                Span::styled("main ", Style::default()),
+                Span::styled("↖12", red),
+            ]
+        };
+        let text = |spans: &[Span]| spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+
+        assert_eq!(text(&truncate_spans(spans(), 8)), "main ↖12");
+        assert_eq!(text(&truncate_spans(spans(), 20)), "main ↖12");
+        // The cut falls inside the second span, so it carries the ellipsis.
+        let cut = truncate_spans(spans(), 6);
+        assert_eq!(text(&cut), "main …");
+        assert_eq!(
+            cut.last().unwrap().style,
+            red,
+            "the ellipsis keeps the style"
+        );
+        assert_eq!(text(&truncate_spans(spans(), 1)), "m");
+        assert!(truncate_spans(spans(), 0).is_empty());
+
+        // Wide characters count two cells.
+        let wide = vec![Span::raw("仓库仓库仓库")];
+        let out = text(&truncate_spans(wide, 8));
+        assert!(out.width() <= 8 && out.ends_with('…'), "{out}");
+    }
+
+    #[test]
+    fn coloured_branch_spans_spell_the_same_text_as_the_plain_branch_text() {
+        for (ahead, behind) in [(0, 0), (2, 0), (0, 3), (2, 3), (10, 100)] {
+            let branch = repo("alpha", "feature/x", ahead, behind).snapshot.branch;
+            let spans = branch_spans(&branch, Style::default(), &DARK);
+            let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(joined, branch_text(&branch), "{ahead}/{behind}");
+        }
+    }
+
+    #[test]
+    fn only_the_branch_list_highlights_the_checked_out_line() {
+        let panel = |kind, content: &str| {
+            let mut app = app_with(vec![repo("alpha", "main", 0, 0)]);
+            app.panel = Some(PanelState::new_text(kind, "Panel".into(), content));
+            app
+        };
+
+        // Branches: `* main` is the current branch, in the accent colour.
+        let mut branches = panel(PanelKind::Branches, "* main abc msg\n  topic abc msg");
+        assert_eq!(fg_of(&mut branches, "* main", "* main"), DARK.accent);
+        assert_eq!(fg_of(&mut branches, "topic", "topic"), DARK.text);
+
+        // Commit log: every line of a linear history starts with `*`; none
+        // of them is "the current one".
+        let mut log = panel(PanelKind::Commits, "* abc1234 first\n* def5678 second");
+        assert_eq!(fg_of(&mut log, "abc1234", "abc1234"), DARK.text);
+        assert_eq!(fg_of(&mut log, "def5678", "def5678"), DARK.text);
     }
 }

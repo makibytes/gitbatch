@@ -238,65 +238,61 @@ impl RepoOpState {
         matches!(self, Self::Success(_) | Self::Fail { .. })
     }
 
+    /// The colour that says what state this row is in. The one place that
+    /// decides it: the table rows, the status bar and the help legend all
+    /// read it, so they can't drift apart.
+    ///
+    /// `Color::Reset` is "nothing to report": an idle, clean, tracking repo
+    /// keeps the terminal's own text colour.
+    pub(super) fn colour(
+        &self,
+        p: &Palette,
+        conflict: bool,
+        has_local: bool,
+        no_upstream: bool,
+    ) -> Color {
+        match self {
+            Self::Success(_) => p.ok,
+            // Credentials, a rejected push and everything else that went
+            // wrong are errors; the icon (`?`, `!`, `✗`) says which.
+            Self::Fail {
+                kind: FailKind::Conflict,
+                ..
+            } => p.conflict,
+            Self::Fail {
+                kind: FailKind::Network,
+                ..
+            } => p.muted,
+            Self::Fail { .. } => p.error,
+            Self::Queued(_) => p.accent,
+            Self::Working => p.working,
+            Self::Idle if no_upstream => p.muted,
+            Self::Idle if has_local => p.local,
+            Self::Idle if conflict => p.conflict,
+            Self::Idle => Color::Reset,
+        }
+    }
+
+    /// Style of a table row. The cursor row is one tinted bar with bold text;
+    /// the text keeps its status colour, so a row doesn't change colour when
+    /// the cursor moves onto it.
     pub(super) fn row_style(
         &self,
+        p: &Palette,
         conflict: bool,
         has_local: bool,
         no_upstream: bool,
         selected: bool,
     ) -> Style {
-        if selected {
-            let bg = match self {
-                Self::Success(_) => C_SEL_SUCCESS_BG,
-                Self::Fail {
-                    kind: FailKind::Credentials,
-                    ..
-                } => C_SEL_CREDS_BG,
-                Self::Fail {
-                    kind: FailKind::Conflict,
-                    ..
-                } => C_SEL_CONFLICT_BG,
-                Self::Fail { .. } => C_SEL_FAIL_BG,
-                Self::Queued(_) => C_SEL_QUEUED_BG,
-                Self::Working => C_SEL_WORKING_BG,
-                Self::Idle if no_upstream => C_SEL_NO_UPSTREAM_BG,
-                Self::Idle if has_local => C_SEL_LOCAL_BG,
-                Self::Idle if conflict => C_SEL_CONFLICT_BG,
-                Self::Idle => C_SEL_DEFAULT_BG,
-            };
-            Style::default()
-                .fg(Color::White)
-                .bg(bg)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            let fg = match self {
-                Self::Success(_) => C_SUCCESS_FG,
-                Self::Fail {
-                    kind: FailKind::Credentials,
-                    ..
-                } => C_CREDS_FG,
-                Self::Fail {
-                    kind: FailKind::Conflict,
-                    ..
-                } => C_CONFLICT_FG,
-                Self::Fail {
-                    kind: FailKind::Network,
-                    ..
-                } => C_NET_FG,
-                Self::Fail { .. } => C_FAIL_FG,
-                Self::Queued(_) => C_QUEUED_FG,
-                Self::Working => C_WORKING_FG,
-                Self::Idle if no_upstream => C_NO_UPSTREAM_FG,
-                Self::Idle if has_local => C_LOCAL_FG,
-                Self::Idle if conflict => C_CONFLICT_FG,
-                Self::Idle => Color::Reset,
-            };
-            if fg == Color::Reset {
-                Style::default()
-            } else {
-                Style::default().fg(fg)
-            }
+        let mut style = Style::default();
+        let fg = self.colour(p, conflict, has_local, no_upstream);
+        if fg != Color::Reset {
+            style = style.fg(fg);
         }
+        if selected {
+            style = style.bg(p.cursor_bg).add_modifier(Modifier::BOLD);
+        }
+        style
     }
 
     pub(super) fn status_icon(&self, conflict: bool, has_local: bool, tick: u64) -> &str {
@@ -455,6 +451,33 @@ pub(super) fn branch_text(b: &BranchStatus) -> String {
         }
     }
     s
+}
+
+/// [`branch_text`] with the counts in their meaning's colour: `↖` commits to
+/// push are the gold of local work, `↘` commits to pull the blue of incoming
+/// ones. The name takes `base`, the row's own style. Same characters as
+/// `branch_text`, so truncation to the column width is unaffected.
+pub(super) fn branch_spans(b: &BranchStatus, base: Style, p: &Palette) -> Vec<Span<'static>> {
+    let mut spans = vec![Span::styled(b.name.clone(), base)];
+    if b.ahead > 0 || b.behind > 0 {
+        spans.push(Span::styled(" ", base));
+        if b.ahead > 0 {
+            spans.push(Span::styled(
+                format!("{ICON_AHEAD}{}", b.ahead),
+                base.fg(p.local),
+            ));
+        }
+        if b.behind > 0 {
+            if b.ahead > 0 {
+                spans.push(Span::styled(" ", base));
+            }
+            spans.push(Span::styled(
+                format!("{ICON_BEHIND}{}", b.behind),
+                base.fg(p.incoming),
+            ));
+        }
+    }
+    spans
 }
 
 // ── Panel ─────────────────────────────────────────────────────────────────────

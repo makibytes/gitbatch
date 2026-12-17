@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 
-use crate::mode::Mode;
+use crate::{config::ThemeChoice, mode::Mode};
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -34,6 +34,10 @@ pub struct Cli {
     #[arg(long = "no-fetch")]
     pub no_fetch: bool,
 
+    /// Colour palette: auto (ask the terminal), dark or light.
+    #[arg(long = "theme", value_name = "THEME")]
+    pub theme: Option<ThemeChoice>,
+
     /// Trace application events.
     #[arg(short = 't', long = "trace")]
     pub trace: bool,
@@ -57,5 +61,15 @@ mod tests {
                 .unwrap()
                 .no_fetch
         );
+    }
+
+    #[test]
+    fn theme_flag_takes_auto_dark_or_light_and_rejects_the_rest() {
+        let theme = |value| Cli::try_parse_from(["gitbatch", "--theme", value]);
+        assert_eq!(theme("auto").unwrap().theme, Some(ThemeChoice::Auto));
+        assert_eq!(theme("dark").unwrap().theme, Some(ThemeChoice::Dark));
+        assert_eq!(theme("light").unwrap().theme, Some(ThemeChoice::Light));
+        assert!(theme("solarized").is_err());
+        assert_eq!(Cli::try_parse_from(["gitbatch"]).unwrap().theme, None);
     }
 }

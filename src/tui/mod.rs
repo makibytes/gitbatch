@@ -39,7 +39,7 @@ use state::{
     RepoView, SelectionOutcome, SortMode, fail_kind, op_state_from_result, result_message,
 };
 use tasks::guarded;
-// The palette is ~80 constants; naming each import would just be noise.
+// Icons, layout constants and the palettes: ~40 names, used all over.
 #[allow(clippy::wildcard_imports)]
 use theme::*;
 use worktree::WtDisplayRow;
@@ -134,6 +134,8 @@ struct App {
     /// repo/worktree mode they were computed for. `None` forces a recompute.
     /// Set to `None` whenever repo or worktree data changes.
     col_widths: Option<ColWidths>,
+    /// Colours of the light or dark theme (chosen once, in `run`).
+    palette: &'static Palette,
 }
 
 /// Repo-table column widths, cached across frames (see `App::col_widths`).
@@ -190,6 +192,7 @@ impl App {
             notice: None,
             startup_notice: None,
             col_widths: None,
+            palette: &DARK,
         }
     }
 
@@ -1065,6 +1068,10 @@ impl App {
 /// runtime's worker threads, so this must be called inside a multi-thread
 /// runtime — as `#[tokio::main]` provides.
 pub fn run(runner: GitRunner, config: &AppConfig, repositories: Vec<PathBuf>) -> Result<()> {
+    // Before the terminal goes raw: `Auto` asks it for its background colour
+    // and reads the answer from the terminal itself.
+    let colors = ColorSupport::detect();
+    let palette = palette_for(config.theme, colors);
     let mut terminal = setup_terminal()?;
     // Fetch is not a TUI batch mode (startup auto-fetch covers it).
     let mode = if config.mode == Mode::Fetch {
@@ -1076,6 +1083,7 @@ pub fn run(runner: GitRunner, config: &AppConfig, repositories: Vec<PathBuf>) ->
     app.fetch_on_start = config.fetch_on_start;
     app.refresh_every = config.refresh_interval;
     app.fetch_every = config.fetch_interval;
+    app.palette = palette;
     app.startup_notice = (!config.warnings.is_empty()).then(|| config.warnings.join("; "));
     app.start_loading(repositories);
 
@@ -1086,13 +1094,16 @@ pub fn run(runner: GitRunner, config: &AppConfig, repositories: Vec<PathBuf>) ->
     // before propagating: an early `?` here used to skip `restore_terminal`
     // entirely, leaving raw mode and the alternate screen engaged and the
     // user's shell looking broken until they blindly typed `reset`.
-    let outcome = run_event_loop(&mut terminal, &mut app);
+    let outcome = run_event_loop(&mut terminal, &mut app, colors);
     restore_terminal(terminal)?;
     outcome
 }
 
-fn run_event_loop(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
-    let colors = ColorSupport::detect();
+fn run_event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &mut App,
+    colors: ColorSupport,
+) -> Result<()> {
     // An idle gitbatch sitting on a couple hundred repos has no reason to
     // repaint 12.5 times a second: redraw only when a background event
     // landed, a key/paste/resize was handled, or something is mid-animation
